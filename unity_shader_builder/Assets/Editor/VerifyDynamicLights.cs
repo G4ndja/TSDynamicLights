@@ -86,6 +86,20 @@ public static class VerifyDynamicLights
                 if (shade > 0.08f && shade < 0.92f) ++softPixels;
             }
             Assert(softPixels > 20, "PCSS did not produce a penumbra");
+
+            // Exaggerate the torch displacement to isolate shadow-map origin from light falloff.
+            Vector3 displacedLight = light + Vector3.right * 1.15f;
+            foreach (int mode in new[] { 1, 2 })
+            {
+                SetLight(displacedLight, 9f, Vector3.down, -2f, mode);
+                Assert(RedGain(Render(), Vector3.zero) > 0.2f, "Uncorrected light did not move the reference shadow");
+                SetLight(displacedLight, 9f, Vector3.down, -2f, mode, displacedLight - light);
+                Color[] torch = Render();
+                Assert(RedGain(torch, Vector3.zero) < 0.02f, "Torch movement shifted its cached shadow");
+                Assert(RedGain(torch, Vector3.right * 1.6f) > 0.2f, "Cached torch shadow darkened its surroundings");
+            }
+            Debug.Log("Dynamic Lights torch offset used the original shadow origin for hard and PCSS maps.");
+
             Vector3 litPoint = new Vector3(1.6f, 0f, 0.3f);
             Vector3 edgePoint = new Vector3(0.75f, 0f, 0.03f);
             camera.nearClipPlane = 0.015f;
@@ -137,7 +151,7 @@ public static class VerifyDynamicLights
             Object.DestroyImmediate(shadowMap);
         }
 
-        void SetLight(Vector3 pos, float range, Vector3 dir, float cone, int mode)
+        void SetLight(Vector3 pos, float range, Vector3 dir, float cone, int mode, Vector3 torchOffset = default)
         {
             commands.Clear();
             commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
@@ -148,6 +162,8 @@ public static class VerifyDynamicLights
             properties.SetVector("_DLDirectionCone", new Vector4(dir.x, dir.y, dir.z, cone));
             properties.SetVector("_DLColor", new Vector4(1f, 0.12f, 0.04f, 9f));
             properties.SetVector("_DLShadow", new Vector4(mode, 1f / Size, 0.7f, 0f));
+            properties.SetVector("_DLTorchOffset", new Vector4(torchOffset.x, torchOffset.y, torchOffset.z,
+                torchOffset == Vector3.zero ? 0f : 1f));
             properties.SetTexture("_DLShadowMap", shadowMap);
             commands.DrawProcedural(Matrix4x4.identity, material, 0, MeshTopology.Triangles, 6, 1, properties);
         }

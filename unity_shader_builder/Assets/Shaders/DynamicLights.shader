@@ -26,6 +26,7 @@ Shader "Hidden/TSDynamicLights/Deferred"
             float4 _DLDirectionCone;
             float4 _DLColor;
             float4 _DLShadow; // mode, inverse resolution, emitter radius, distance fade
+            float4 _DLTorchOffset; // movement from the cached shadow origin, shadow correction enabled
 
             struct FragmentInput
             {
@@ -153,7 +154,17 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 float cosine = dot(surfaceNormal, -fromLight);
                 clip(cosine - 0.001);
 
-                float shadow = lerp(Visibility(fromLight, distance, surfaceNormal, cosine), 1.0, _DLShadow.w);
+                float3 shadowRay = fromLight;
+                float shadowDistance = distance;
+                float shadowCosine = cosine;
+                [branch] if (_DLTorchOffset.w > 0.5)
+                {
+                    float3 shadowOffset = offset + _DLTorchOffset.xyz;
+                    shadowDistance = sqrt(max(1e-6, dot(shadowOffset, shadowOffset)));
+                    shadowRay = shadowOffset / shadowDistance;
+                    shadowCosine = saturate(dot(surfaceNormal, -shadowRay));
+                }
+                float shadow = lerp(Visibility(shadowRay, shadowDistance, surfaceNormal, shadowCosine), 1.0, _DLShadow.w);
                 float edge = saturate(1.0 - r2 / maxRange2);
                 float falloff = edge * edge / (1.0 + r2 * 0.24);
                 float3 diffuse = tex2D(_CameraGBufferTexture0, uv).rgb;

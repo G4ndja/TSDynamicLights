@@ -18,6 +18,7 @@ namespace TSDynamicLights
         public ShadowMode Shadows = ShadowMode.Pcss;
         public ShadowMode PreferredShadowMode = ShadowMode.Pcss;
         public bool Enabled = true;
+        public bool Torch;
         public Vector3 Anchor;
         public Vector3 Direction = Vector3.down;
         public Vector3 Up;
@@ -30,6 +31,9 @@ namespace TSDynamicLights
 
         [JsonIgnore]
         public Vector3 Position => Anchor + Vector3.up * Height;
+
+        [JsonIgnore]
+        public bool IsTorch => Kind == LightKind.Point && Torch;
 
         [JsonIgnore]
         public float MaxIntensity => Kind == LightKind.Spot ? 128f : 32f;
@@ -88,6 +92,7 @@ namespace TSDynamicLights
             EmitterRadius = Clamp(EmitterRadius, 0.03f, 0.9f, DefaultEmitterRadius);
             Color = new Color(Clamp(Color.r, 0f, 1f, 1f), Clamp(Color.g, 0f, 1f, 1f), Clamp(Color.b, 0f, 1f, 1f));
             if (Kind != LightKind.Spot) Kind = LightKind.Point;
+            if (Kind == LightKind.Spot) Torch = false;
             if (Shadows < ShadowMode.Off || Shadows > ShadowMode.Pcss) Shadows = ShadowMode.Hard;
             if (Shadows != ShadowMode.Off)
                 PreferredShadowMode = Shadows;

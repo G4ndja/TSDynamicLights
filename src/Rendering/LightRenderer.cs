@@ -29,6 +29,7 @@ namespace TSDynamicLights.Rendering
         private static readonly int ColorId = Shader.PropertyToID("_DLColor");
         private static readonly int ShadowId = Shader.PropertyToID("_DLShadow");
         private static readonly int ShadowMapId = Shader.PropertyToID("_DLShadowMap");
+        private static readonly int TorchOffsetId = Shader.PropertyToID("_DLTorchOffset");
         private static readonly int InvProjId = Shader.PropertyToID("_DLInvProj");
         private static readonly int CameraToWorldId = Shader.PropertyToID("_DLCameraToWorld");
         private readonly Plane[] _planes = new Plane[6];
@@ -96,10 +97,12 @@ namespace TSDynamicLights.Rendering
             {
                 if (!light.Enabled || light.Intensity <= 0f || light.Color.maxColorComponent <= 0f) continue;
                 float distanceSq = (cameraPosition - light.Position).sqrMagnitude;
+                float motion = light.IsTorch ? TorchFlicker.MotionRadius : 0f;
                 float limit = _lightDistance + light.Range;
                 if (distanceSq >= limit * limit) continue;
 
                 Bounds bounds = LightVolume.Bounds(light);
+                if (motion > 0f) bounds.Expand(2f * motion);
                 if (!GeometryUtility.TestPlanesAABB(_planes, bounds) ||
                     !LightVolume.TryViewportBounds(camera, bounds, out Vector4 rect))
                     continue;
@@ -120,12 +123,24 @@ namespace TSDynamicLights.Rendering
             _commands.SetGlobalMatrix(InvProjId, GL.GetGPUProjectionMatrix(camera.projectionMatrix, false).inverse);
             _commands.SetGlobalMatrix(CameraToWorldId, camera.cameraToWorldMatrix);
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            float time = Time.unscaledTime;
             foreach (var item in _visible)
             {
                 var light = item.Light;
                 Vector3 pos = light.Position;
                 Vector3 dir = light.Direction;
                 var color = linear ? light.Color.linear : light.Color;
+                float intensity = light.Intensity * item.LightWeight;
+                Vector3 torchOffset = Vector3.zero;
+                bool torch = light.IsTorch;
+                if (torch)
+                {
+                    TorchFlicker.Sample(light.Id, time, color, linear, out torchOffset, out Color flickerColor,
+                        out float flickerIntensity);
+                    pos += torchOffset;
+                    color = flickerColor;
+                    intensity *= flickerIntensity;
+                }
                 float cos = light.Kind == LightKind.Spot ? Mathf.Cos(light.Angle * 0.5f * Mathf.Deg2Rad) : -2f;
                 var map = item.ShadowWeight > 0f ? _shadows.Map(light) : null;
                 if (map != null) Shadowed++;
@@ -133,9 +148,11 @@ namespace TSDynamicLights.Rendering
                 _properties.SetVector(RectId, item.Rect);
                 _properties.SetVector(PositionId, new Vector4(pos.x, pos.y, pos.z, light.Range));
                 _properties.SetVector(DirectionId, new Vector4(dir.x, dir.y, dir.z, cos));
-                _properties.SetVector(ColorId, new Vector4(color.r, color.g, color.b, light.Intensity * item.LightWeight));
+                _properties.SetVector(ColorId, new Vector4(color.r, color.g, color.b, intensity));
                 _properties.SetVector(ShadowId, new Vector4(map == null ? 0 : (int)light.Shadows,
                     1f / _shadows.Resolution, light.EmitterRadius, 1f - item.ShadowWeight));
+                _properties.SetVector(TorchOffsetId, new Vector4(torchOffset.x, torchOffset.y, torchOffset.z,
+                    torch && map != null ? 1f : 0f));
                 if (map != null) _properties.SetTexture(ShadowMapId, map);
                 _commands.DrawProcedural(Matrix4x4.identity, _material, 0, MeshTopology.Triangles, 6, 1, _properties);
             }

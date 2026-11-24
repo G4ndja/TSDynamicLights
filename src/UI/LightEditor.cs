@@ -366,6 +366,8 @@ namespace TSDynamicLights
             light.Height = Slider("Высота", light.Height, -3f, 16f, "0.00");
             light.Range = Slider("Радиус", light.Range, 0.75f, 48f, "0.0");
             light.Intensity = Slider("Интенсивность", light.Intensity, 0f, light.MaxIntensity, "0.0");
+            if (light.Kind == LightKind.Point)
+                light.Torch = GUILayout.Toggle(light.Torch, "Факел");
             if (light.Kind == LightKind.Spot)
             {
                 light.Angle = Slider("Угол луча", light.Angle, 12f, 120f, "0°");
