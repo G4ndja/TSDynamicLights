@@ -26,6 +26,8 @@ namespace TSDynamicLights.Rendering
         private readonly List<CreatureBoardAsset> _removed = new List<CreatureBoardAsset>();
         private int _scan;
 
+        public bool Any => _casters.Count != 0;
+
         public void Update(Action<Bounds> invalidate, float now)
         {
             ++_scan;
@@ -137,7 +139,24 @@ namespace TSDynamicLights.Rendering
 
                     if (mesh == null) continue;
                     for (int submesh = 0; submesh < mesh.subMeshCount; ++submesh)
-                        commands.DrawMesh(mesh, renderer.localToWorldMatrix, material, submesh, 0);
+                        commands.DrawMesh(mesh, renderer.localToWorldMatrix, material, submesh, 2);
+                }
+            }
+        }
+
+        public void RecordReceivers(CommandBuffer commands, Plane[] planes, Material material)
+        {
+            foreach (var caster in _casters.Values)
+            {
+                if (!caster.HasBounds || !GeometryUtility.TestPlanesAABB(planes, caster.Bounds)) continue;
+                foreach (var renderer in caster.Renderers)
+                {
+                    if (!Renderable(renderer)) continue;
+                    Mesh mesh = renderer is SkinnedMeshRenderer skin ? skin.sharedMesh :
+                        renderer.GetComponent<MeshFilter>()?.sharedMesh;
+                    if (mesh == null) continue;
+                    for (int submesh = 0; submesh < mesh.subMeshCount; ++submesh)
+                        commands.DrawRenderer(renderer, material, submesh, 3);
                 }
             }
         }

@@ -67,6 +67,7 @@ namespace TSDynamicLights.Rendering
 
         public int Resolution => _resolution;
         public bool Available => !_failed;
+        public MiniatureCasters Miniatures => _minis;
 
         public ShadowCache(int resolution, ManualLogSource log)
         {
@@ -89,7 +90,7 @@ namespace TSDynamicLights.Rendering
             if (_board != null) _board.OnZoneHasPresented += ZoneChanged;
         }
 
-        public void Update(IReadOnlyList<LightEntry> selected)
+        public void Update(IReadOnlyList<LightEntry> selected, Material miniatureMaterial)
         {
             if (_board == null) return;
 
@@ -124,11 +125,14 @@ namespace TSDynamicLights.Rendering
                         SharedBatchRenderer.SetBatchShadowRenderingState(true);
                     }
                 }
+                else if (MapReady(next, light) && !next.Dirty)
+                    _capture.RefreshMiniatures(_camera, next.Cube, light, _minis, miniatureMaterial);
                 else
                     Render();
 
                 next.CaptureState(light, now);
-                void Render() => _capture.Capture(_board, _camera, light, next.Cube, _occluder, _floor, _floorMaterial, _minis);
+                void Render() => _capture.Capture(_board, _camera, light, next.Cube, _occluder, _floor,
+                    _floorMaterial, _minis, miniatureMaterial);
             }
             catch (Exception ex)
             {
@@ -264,9 +268,9 @@ namespace TSDynamicLights.Rendering
 
         private RenderTexture CreateCube()
         {
-            var format = SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, FormatUsage.Render) &&
-                SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, FormatUsage.Sample)
-                ? GraphicsFormat.R32_SFloat : GraphicsFormat.R32G32_SFloat;
+            // R holds board distance squared. G holds the miniature distance subtracted from 8192.
+            var format = SystemInfo.IsFormatSupported(GraphicsFormat.R32G32_SFloat, FormatUsage.Blend)
+                ? GraphicsFormat.R32G32_SFloat : GraphicsFormat.R32G32B32A32_SFloat;
             var cube = new RenderTexture(_resolution, _resolution, 24, format, 0)
             {
                 name = "Dynamic Lights shadow map",

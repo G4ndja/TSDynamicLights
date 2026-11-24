@@ -19,6 +19,8 @@ namespace TSDynamicLights
         private Rect _window = new Rect(24, 85, 402, 634);
         private Vector2 _listScroll, _editorScroll;
         private bool _open, _ready, _confirmRemove, _gizmoConsumedClick;
+        private bool _canEdit;
+        private int? _receivedLights;
         private ActionMode _mode;
         private LightEntry _selected;
         private string _hex = string.Empty;
@@ -50,6 +52,19 @@ namespace TSDynamicLights
         }
 
         public bool DraggingGizmo => _gizmo.Dragging;
+
+        public void SetEditingAccess(bool canEdit, int? receivedLights)
+        {
+            _receivedLights = receivedLights;
+            if (_canEdit && !canEdit)
+            {
+                FinishGizmo(cancel: true);
+                ReleaseTool();
+                Select(null);
+                _mode = ActionMode.None;
+            }
+            _canEdit = canEdit;
+        }
 
         public void Toggle(bool boardAvailable)
         {
@@ -101,6 +116,7 @@ namespace TSDynamicLights
 
         private bool ClaimTool()
         {
+            if (!_canEdit) return false;
             if (_tool != null && _tool.IsActiveTool) return true;
             if (!BoardToolManager.HasInstance || SwitchTool == null) return false;
             try
@@ -161,7 +177,7 @@ namespace TSDynamicLights
 
         public void BoardClick(CameraController.CameraClickEvent click)
         {
-            if (!_ready || !CameraController.HasInstance) return;
+            if (!_ready || !_canEdit || !CameraController.HasInstance) return;
             Vector2 mouse = new Vector2(click.position.x, Screen.height - click.position.y);
             var interaction = click.interactionType;
             if (DraggingGizmo)
@@ -263,7 +279,7 @@ namespace TSDynamicLights
             _window.height = Mathf.Clamp(Screen.height - 100, 390, 680);
             _window.x = Mathf.Clamp(_window.x, 0, Mathf.Max(0, Screen.width - _window.width));
             _window.y = Mathf.Clamp(_window.y, 0, Mathf.Max(0, Screen.height - _window.height));
-            if (_ready && Event.current.type == EventType.Repaint)
+            if (_ready && _canEdit && Event.current.type == EventType.Repaint)
             {
                 LightGizmos.Draw(_camera, _store.Lights, _selected, _body);
                 if (_mode == ActionMode.None) _gizmo.Draw(_camera, _selected, _gizmoLabel);
@@ -289,6 +305,14 @@ namespace TSDynamicLights
             GUILayout.Space(11);
             if (!_ready)
             {
+                GUI.DragWindow(new Rect(0, 0, _window.width - 42, 38));
+                return;
+            }
+
+            if (!_canEdit)
+            {
+                GUILayout.Label(_receivedLights.HasValue ? $"Источников от мастера — {_receivedLights.Value}"
+                    : "Ожидание освещения от мастера.", _body);
                 GUI.DragWindow(new Rect(0, 0, _window.width - 42, 38));
                 return;
             }

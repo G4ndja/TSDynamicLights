@@ -47,6 +47,7 @@ namespace TSDynamicLights
         public IReadOnlyList<LightEntry> Lights => _document.Lights;
         public bool Ready => _path != null;
         public string Error { get; private set; }
+        public ulong Revision { get; private set; }
 
         public BoardLightStore(string directory, ManualLogSource log)
         {
@@ -68,13 +69,7 @@ namespace TSDynamicLights
             {
                 var document = JsonConvert.DeserializeObject<Document>(File.ReadAllText(path), Serializer);
                 if (document?.Lights == null) throw new InvalidDataException("Missing lights list.");
-                document.Lights.RemoveAll(light => light == null);
-                var ids = new HashSet<string>();
-                foreach (var light in document.Lights)
-                {
-                    light.Normalize();
-                    if (!ids.Add(light.Id)) light.Id = Guid.NewGuid().ToString("N");
-                }
+                Normalize(document.Lights);
                 _document = document;
                 return true;
             }
@@ -110,8 +105,36 @@ namespace TSDynamicLights
 
         public void Changed()
         {
+            ++Revision;
             _dirty = true;
             _saveAt = Time.unscaledTime + 0.45f;
+        }
+
+        internal string EncodeSnapshot() => JsonConvert.SerializeObject(_document.Lights, Formatting.None, Serializer);
+
+        internal static List<LightEntry> DecodeSnapshot(string json)
+        {
+            var lights = JsonConvert.DeserializeObject<List<LightEntry>>(json, Serializer)
+                ?? throw new InvalidDataException("Missing lights list.");
+            Normalize(lights);
+            return lights;
+        }
+
+        internal void Adopt(List<LightEntry> lights)
+        {
+            _document = new Document { Lights = lights };
+            Changed();
+        }
+
+        private static void Normalize(List<LightEntry> lights)
+        {
+            lights.RemoveAll(light => light == null);
+            var ids = new HashSet<string>();
+            foreach (var light in lights)
+            {
+                light.Normalize();
+                if (!ids.Add(light.Id)) light.Id = Guid.NewGuid().ToString("N");
+            }
         }
 
         public void Tick()

@@ -13,13 +13,15 @@ namespace TSDynamicLights.Rendering
             public readonly Vector4 Rect;
             public readonly float LightWeight;
             public readonly float ShadowWeight;
+            public readonly RenderTexture Map;
 
-            public VisibleLight(LightEntry light, Vector4 rect, float lightWeight, float shadowWeight)
+            public VisibleLight(LightEntry light, Vector4 rect, float lightWeight, float shadowWeight, RenderTexture map)
             {
                 Light = light;
                 Rect = rect;
                 LightWeight = lightWeight;
                 ShadowWeight = shadowWeight;
+                Map = map;
             }
         }
 
@@ -32,6 +34,9 @@ namespace TSDynamicLights.Rendering
         private static readonly int TorchOffsetId = Shader.PropertyToID("_DLTorchOffset");
         private static readonly int InvProjId = Shader.PropertyToID("_DLInvProj");
         private static readonly int CameraToWorldId = Shader.PropertyToID("_DLCameraToWorld");
+        private static readonly int ReceiverMaskId = Shader.PropertyToID("_DLMiniatureReceivers");
+        private static readonly int ReceiverMaskActiveId = Shader.PropertyToID("_DLReceiversActive");
+        private static readonly int ReceiverSizeId = Shader.PropertyToID("_DLReceiverSize");
         private readonly Plane[] _planes = new Plane[6];
         private readonly List<VisibleLight> _visible = new List<VisibleLight>();
         private readonly List<LightEntry> _selectedShadows = new List<LightEntry>();
@@ -64,7 +69,7 @@ namespace TSDynamicLights.Rendering
                 _visible.Clear();
                 _selectedShadows.Clear();
                 Shadowed = 0;
-                shadows.Update(_selectedShadows);
+                shadows.Update(_selectedShadows, _material);
                 Attach(null);
                 return;
             }
@@ -79,7 +84,7 @@ namespace TSDynamicLights.Rendering
                 if ((cameraPosition - light.Position).sqrMagnitude >= limit * limit)
                     _selectedShadows.RemoveAt(i);
             }
-            shadows.Update(_selectedShadows);
+            shadows.Update(_selectedShadows, _material);
             Attach(camera);
         }
 
@@ -111,12 +116,25 @@ namespace TSDynamicLights.Rendering
                 float lightWeight = Mathf.Clamp01((_lightDistance - distance) / Mathf.Min(12f, _lightDistance * 0.15f));
                 float shadowWeight = light.Shadows == ShadowMode.Off ? 0f
                     : Mathf.Clamp01((_shadowDistance - distance) / Mathf.Min(8f, _shadowDistance * 0.15f));
-                _visible.Add(new VisibleLight(light, rect, lightWeight, shadowWeight));
+                var map = shadowWeight > 0f ? _shadows.Map(light) : null;
+                if (map != null) Shadowed++;
+                _visible.Add(new VisibleLight(light, rect, lightWeight, shadowWeight, map));
                 if (shadowWeight > 0f) _selectedShadows.Add(light);
             }
 
             if (_visible.Count == 0) return;
 
+            bool mask = Shadowed != 0 && _shadows.Miniatures.Any;
+            _commands.SetGlobalFloat(ReceiverMaskActiveId, mask ? 1f : 0f);
+            if (mask)
+            {
+                int width = camera.scaledPixelWidth, height = camera.scaledPixelHeight;
+                _commands.GetTemporaryRT(ReceiverMaskId, width, height, 0, FilterMode.Point, RenderTextureFormat.R8);
+                _commands.SetRenderTarget(ReceiverMaskId);
+                _commands.ClearRenderTarget(false, true, Color.clear);
+                _commands.SetGlobalVector(ReceiverSizeId, new Vector4(1f / width, 1f / height, 0f, 0f));
+                _shadows.Miniatures.RecordReceivers(_commands, _planes, _material);
+            }
             _commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             // Keep the projection in GPU depth space, including reversed Z.
             // The shader already accounts for the target's vertical orientation.
@@ -142,8 +160,7 @@ namespace TSDynamicLights.Rendering
                     intensity *= flickerIntensity;
                 }
                 float cos = light.Kind == LightKind.Spot ? Mathf.Cos(light.Angle * 0.5f * Mathf.Deg2Rad) : -2f;
-                var map = item.ShadowWeight > 0f ? _shadows.Map(light) : null;
-                if (map != null) Shadowed++;
+                var map = item.Map;
                 _properties.Clear();
                 _properties.SetVector(RectId, item.Rect);
                 _properties.SetVector(PositionId, new Vector4(pos.x, pos.y, pos.z, light.Range));
@@ -156,6 +173,7 @@ namespace TSDynamicLights.Rendering
                 if (map != null) _properties.SetTexture(ShadowMapId, map);
                 _commands.DrawProcedural(Matrix4x4.identity, _material, 0, MeshTopology.Triangles, 6, 1, _properties);
             }
+            if (mask) _commands.ReleaseTemporaryRT(ReceiverMaskId);
         }
 
         private void Attach(Camera camera)

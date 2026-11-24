@@ -1,6 +1,6 @@
 {
   "name": "TSDynamicLights",
-  "version_number": "0.1.5",
+  "version_number": "0.1.6",
   "website_url": "",
   "description": "Точечные источники света и прожекторы для TaleSpire. Редактор светильников, карты теней и мягкие тени PCSS.",
   "dependencies": [

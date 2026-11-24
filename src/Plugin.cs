@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using BepInEx;
 using BepInEx.Configuration;
+using TSDynamicLights.Net;
 using TSDynamicLights.Rendering;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -14,12 +15,14 @@ namespace TSDynamicLights
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
-        public const string Version = "0.1.5";
+        public const string Version = "0.1.6";
         private ConfigEntry<KeyCode> _menuKey;
         private BoardLightStore _store;
         private LightEditor _editor;
         private LightRenderer _renderer;
         private ShadowCache _shadows;
+        private LightSyncSession _lightSession;
+        private LightPhotonSync _lightSync;
         private AssetBundle _bundle;
         private Guid _boardId;
 
@@ -35,6 +38,8 @@ namespace TSDynamicLights
                 "Расстояние от камеры до границы радиуса источника, после которого свет отключается.",
                 new AcceptableValueRange<float>(8f, 512f)));
             _store = new BoardLightStore(Path.Combine(Paths.ConfigPath, "TSDynamicLights", "boards"), Logger);
+            _lightSession = new LightSyncSession(_store, Logger);
+            _lightSync = new LightPhotonSync(_lightSession, Logger);
             _editor = new LightEditor(_store, Logger);
             _shadows = new ShadowCache(resolution.Value, Logger);
             try
@@ -69,12 +74,15 @@ namespace TSDynamicLights
             }
 
             Camera camera = ready && boardAvailable ? CameraController.GetCamera() : null;
+            _lightSync.Tick(camera != null ? current : Guid.Empty, Time.unscaledTime, _editor.DraggingGizmo);
+            bool canEdit = camera != null && LocalClient.HasInstance && LocalClient.IsInGmMode && !_lightSession.Following;
+            _editor.SetEditingAccess(canEdit, _lightSession.Remote?.Count);
             if (Input.GetKeyDown(_menuKey.Value) && !IsTextInputFocused())
                 _editor.Toggle(camera != null);
 
             _editor.SetBoardAvailable(camera != null);
             _shadows.UseBoard(camera != null ? BoardSessionManager.BoardPresentation : null);
-            _renderer?.Render(camera, camera == null ? null : _store.Lights, _shadows);
+            _renderer?.Render(camera, canEdit ? _store.Lights : _lightSession.Remote, _shadows);
             _editor.RendererStatus(camera, _renderer, _shadows);
         }
 
@@ -95,6 +103,7 @@ namespace TSDynamicLights
         private void OnDestroy()
         {
             _editor?.Dispose();
+            _lightSync?.Dispose();
             _store?.Flush();
             _renderer?.Dispose();
             _shadows?.Dispose();

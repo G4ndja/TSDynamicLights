@@ -77,6 +77,25 @@ namespace TSDynamicLights
             Shadows = mode;
         }
 
+        internal void Apply(LightEntry snapshot)
+        {
+            Name = snapshot.Name;
+            Kind = snapshot.Kind;
+            Shadows = snapshot.Shadows;
+            PreferredShadowMode = snapshot.PreferredShadowMode;
+            Enabled = snapshot.Enabled;
+            Torch = snapshot.Torch;
+            Anchor = snapshot.Anchor;
+            Direction = snapshot.Direction;
+            Up = snapshot.Up;
+            Height = snapshot.Height;
+            Range = snapshot.Range;
+            Intensity = snapshot.Intensity;
+            Angle = snapshot.Angle;
+            EmitterRadius = snapshot.EmitterRadius;
+            Color = snapshot.Color;
+        }
+
         public void Normalize()
         {
             if (string.IsNullOrEmpty(Id)) Id = Guid.NewGuid().ToString("N");

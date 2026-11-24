@@ -28,6 +28,7 @@ namespace TSDynamicLights.Rendering
         };
         private readonly CommandBuffer[] _faces = new CommandBuffer[6];
         private readonly CommandBuffer _floor = new CommandBuffer { name = "Dynamic lights floor" };
+        private readonly CommandBuffer _miniatures = new CommandBuffer { name = "Dynamic lights miniature depths" };
         private readonly MaterialPropertyBlock _properties = new MaterialPropertyBlock();
 
         public bool UsesCamera { get; } = SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11;
@@ -55,7 +56,9 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        public void Render(Camera camera, Vector3 eye, float range, RenderTexture target, Mesh floor, Material floorMaterial, int faceMask, bool hasGeometry, MiniatureCasters minis, LightEntry light)
+        public void Render(Camera camera, Vector3 eye, float range, RenderTexture target, Mesh floor,
+            Material floorMaterial, int faceMask, bool hasGeometry, MiniatureCasters minis,
+            LightEntry light, Material miniatureMaterial)
         {
             _floor.Clear();
             if (floor != null)
@@ -64,11 +67,11 @@ namespace TSDynamicLights.Rendering
                     new Vector3(range * 4f, 1f, range * 4f)), floorMaterial, 0, 0);
             }
 
-            minis?.Record(_floor, light, floorMaterial);
+            RecordMiniatures(minis, light, miniatureMaterial);
 
             if (!UsesCamera)
             {
-                RenderFacesDirectly(camera, eye, target, faceMask, hasGeometry);
+                RenderFacesDirectly(camera, eye, target, faceMask, true, hasGeometry);
                 return;
             }
 
@@ -81,20 +84,41 @@ namespace TSDynamicLights.Rendering
                 try
                 {
                     camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor);
+                    camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _miniatures);
                     try
                     {
                         if (!camera.RenderToCubemap(target, 1 << face))
                             throw new InvalidOperationException("Rendering the shadow cubemap face failed.");
                     }
-                    finally { camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor); }
+                    finally
+                    {
+                        camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _miniatures);
+                        camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor);
+                    }
                 }
                 finally { if (pass != null) camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, pass); }
             }
         }
 
+        public void RefreshMiniatures(Camera camera, RenderTexture target, LightEntry light,
+            MiniatureCasters minis, Material material)
+        {
+            RecordMiniatures(minis, light, material);
+            RenderFacesDirectly(camera, light.Position, target, LightVolume.ShadowFaces(light), false, false);
+        }
+
+        private void RecordMiniatures(MiniatureCasters minis, LightEntry light, Material material)
+        {
+            _miniatures.Clear();
+            if (material == null) return;
+            _miniatures.DrawProcedural(Matrix4x4.identity, material, 1, MeshTopology.Triangles, 3);
+            minis?.Record(_miniatures, light, material);
+        }
+
         // Match the built-in cubemap camera's exact face basis. Approximating the 90-degree
         // rotations with quaternions can shift depth comparisons along overlapping triangles.
-        private void RenderFacesDirectly(Camera camera, Vector3 eye, RenderTexture target, int faceMask, bool hasGeometry)
+        private void RenderFacesDirectly(Camera camera, Vector3 eye, RenderTexture target, int faceMask,
+            bool renderBoard, bool hasGeometry)
         {
             var projection = Matrix4x4.Perspective(90f, 1f, camera.nearClipPlane, camera.farClipPlane);
             var previousTarget = RenderTexture.active;
@@ -109,7 +133,7 @@ namespace TSDynamicLights.Rendering
                 {
                     if ((faceMask & (1 << face)) == 0) continue;
                     Graphics.SetRenderTarget(target, 0, (CubemapFace)face);
-                    GL.Clear(true, true, camera.backgroundColor);
+                    if (renderBoard) GL.Clear(true, true, camera.backgroundColor);
 
                     var view = Matrix4x4.identity;
                     view.SetRow(0, ViewRow(Right[face], eye));
@@ -117,8 +141,12 @@ namespace TSDynamicLights.Rendering
                     view.SetRow(2, ViewRow(Back[face], eye));
                     GL.modelview = view;
                     GL.LoadProjectionMatrix(projection);
-                    if (hasGeometry) Graphics.ExecuteCommandBuffer(_faces[face]);
-                    Graphics.ExecuteCommandBuffer(_floor);
+                    if (renderBoard)
+                    {
+                        if (hasGeometry) Graphics.ExecuteCommandBuffer(_faces[face]);
+                        Graphics.ExecuteCommandBuffer(_floor);
+                    }
+                    Graphics.ExecuteCommandBuffer(_miniatures);
                 }
             }
             finally
@@ -137,6 +165,7 @@ namespace TSDynamicLights.Rendering
         {
             foreach (var face in _faces) face.Release();
             _floor.Release();
+            _miniatures.Release();
         }
     }
 }
