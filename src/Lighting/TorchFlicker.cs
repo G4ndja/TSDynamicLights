@@ -4,7 +4,7 @@ namespace TSDynamicLights
 {
     internal static class TorchFlicker
     {
-        public const float MotionRadius = 0.22f;
+        public const float MotionRadius = 0.11f;
         private const float FlickerSpeed = 0.7f;
 
         public static Vector3 Offset(string id, float time) => Offset(Seed(id), time);
@@ -25,9 +25,9 @@ namespace TSDynamicLights
         }
 
         private static Vector3 Offset(Vector2 seed, float time) => new Vector3(
-            0.14f * Noise(seed, time * 1.3f, 25f),
-            0.085f * Noise(seed, time * 1.9f, 42f),
-            0.14f * Noise(seed, time * 1.1f, 58f));
+            0.07f * Noise(seed, time * 1.3f, 25f),
+            0.0425f * Noise(seed, time * 1.9f, 42f),
+            0.07f * Noise(seed, time * 1.1f, 58f));
 
         private static float Noise(Vector2 seed, float sample, float channel) =>
             Mathf.Clamp01(Mathf.PerlinNoise(seed.x + channel, seed.y + sample)) * 2f - 1f;

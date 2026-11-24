@@ -11,11 +11,12 @@ using TMPro;
 
 namespace TSDynamicLights
 {
-    [BepInPlugin(PluginGuid, "TSDynamicLights", Version)]
+    [BepInPlugin(PluginGuid, PluginName, Version)]
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
-        public const string Version = "0.1.8";
+        public const string PluginName = "TSDynamicLights";
+        public const string Version = "0.1.9";
         private ConfigEntry<KeyCode> _menuKey;
         private BoardLightStore _store;
         private LightEditor _editor;
@@ -23,6 +24,7 @@ namespace TSDynamicLights
         private ShadowCache _shadows;
         private LightSyncSession _lightSession;
         private LightPhotonSync _lightSync;
+        private LoginModBadge _loginBadge;
         private AssetBundle _bundle;
         private Guid _boardId;
 
@@ -42,6 +44,7 @@ namespace TSDynamicLights
             _lightSync = new LightPhotonSync(_lightSession, Logger);
             _editor = new LightEditor(_store, Logger);
             _shadows = new ShadowCache(resolution.Value, Logger);
+            _loginBadge = new LoginModBadge(PluginName, Version, Logger);
             try
             {
                 using var stream = GetType().Assembly.GetManifestResourceStream("TSDynamicLights.assets.bundles.tsdynamiclights_shaders.bundle");
@@ -103,6 +106,7 @@ namespace TSDynamicLights
         private void OnDestroy()
         {
             _editor?.Dispose();
+            _loginBadge?.Dispose();
             _lightSync?.Dispose();
             _store?.Flush();
             _renderer?.Dispose();

@@ -13,7 +13,7 @@ namespace TSDynamicLights.Rendering
         private const float IdleSeconds = 5f;
         private const float AllocationRetrySeconds = 5f;
         private const float TorchCaptureInterval = 1f / 12f;
-        private const float TorchCaptureStep = 0.012f;
+        private const float TorchCaptureStep = 0.006f;
 
         private sealed class Slot
         {
