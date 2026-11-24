@@ -25,7 +25,7 @@ Shader "Hidden/TSDynamicLights/Deferred"
             float4 _DLPositionRange;
             float4 _DLDirectionCone;
             float4 _DLColor;
-            float4 _DLShadow; // mode, inverse resolution, emitter radius, unused
+            float4 _DLShadow; // mode, inverse resolution, emitter radius, distance fade
 
             struct FragmentInput
             {
@@ -153,7 +153,7 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 float cosine = dot(surfaceNormal, -fromLight);
                 clip(cosine - 0.001);
 
-                float shadow = Visibility(fromLight, distance, surfaceNormal, cosine);
+                float shadow = lerp(Visibility(fromLight, distance, surfaceNormal, cosine), 1.0, _DLShadow.w);
                 float edge = saturate(1.0 - r2 / maxRange2);
                 float falloff = edge * edge / (1.0 + r2 * 0.24);
                 float3 diffuse = tex2D(_CameraGBufferTexture0, uv).rgb;

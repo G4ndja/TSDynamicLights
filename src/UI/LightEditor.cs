@@ -14,10 +14,11 @@ namespace TSDynamicLights
             BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(BoardTool), typeof(BoardToolManager.Type) }, null);
         private readonly BoardLightStore _store;
         private readonly ManualLogSource _log;
+        private readonly LightTransformGizmo _gizmo = new LightTransformGizmo();
         private readonly int _windowId = "TSDynamicLights.Editor".GetHashCode();
         private Rect _window = new Rect(24, 85, 402, 634);
         private Vector2 _listScroll, _editorScroll;
-        private bool _open, _ready, _confirmRemove;
+        private bool _open, _ready, _confirmRemove, _gizmoConsumedClick;
         private ActionMode _mode;
         private LightEntry _selected;
         private string _hex = string.Empty;
@@ -27,7 +28,7 @@ namespace TSDynamicLights
         private GameObject _toolObject;
         private LightPlacementTool _tool;
         private BoardTool _previousTool;
-        private GUIStyle _header, _body, _muted, _button, _selectedButton, _field;
+        private GUIStyle _header, _body, _muted, _button, _selectedButton, _field, _gizmoLabel;
         private Font _font;
         private Texture2D _panel, _card, _accent, _hover;
         private GUIStyle _windowStyle, _cardStyle;
@@ -47,6 +48,8 @@ namespace TSDynamicLights
             }
         }
 
+        public bool DraggingGizmo => _gizmo.Dragging;
+
         public void Toggle(bool boardAvailable)
         {
             if (_open) { Close(); return; }
@@ -56,6 +59,7 @@ namespace TSDynamicLights
 
         public void SetBoardAvailable(bool ready)
         {
+            if (!ready) FinishGizmo();
             if (!_ready && ready && _open) ClaimTool();
             _ready = ready;
             if (_open && ready && Input.GetKeyDown(KeyCode.Escape)) Back();
@@ -63,6 +67,7 @@ namespace TSDynamicLights
 
         public void OnBoardChanged()
         {
+            FinishGizmo();
             ReleaseTool();
             Select(null);
             _mode = ActionMode.None;
@@ -71,6 +76,7 @@ namespace TSDynamicLights
 
         private void Close()
         {
+            FinishGizmo();
             _open = false;
             _mode = ActionMode.None;
             ReleaseTool();
@@ -78,15 +84,19 @@ namespace TSDynamicLights
 
         internal void Back()
         {
-            if (_mode != ActionMode.None) _mode = ActionMode.None;
+            if (DraggingGizmo) FinishGizmo(cancel: true);
+            else if (_mode != ActionMode.None) _mode = ActionMode.None;
             else Close();
         }
 
         internal void OnToolEnded()
         {
+            FinishGizmo();
             _mode = ActionMode.None;
             _open = false;
         }
+
+        internal void OnFocusLost() => FinishGizmo();
 
         private bool ClaimTool()
         {
@@ -151,10 +161,27 @@ namespace TSDynamicLights
         public void BoardClick(CameraController.CameraClickEvent click)
         {
             if (!_ready || !CameraController.HasInstance) return;
+            Vector2 mouse = new Vector2(click.position.x, Screen.height - click.position.y);
+            var interaction = click.interactionType;
+            if (DraggingGizmo)
+            {
+                if (interaction == CameraController.ClickEventInteraction.WHILE_DOWN ||
+                    interaction == CameraController.ClickEventInteraction.UP)
+                    _gizmo.Drag(_camera, mouse);
+                if (interaction == CameraController.ClickEventInteraction.UP) FinishGizmo();
+                return;
+            }
+            if (interaction == CameraController.ClickEventInteraction.DOWN)
+            {
+                _gizmoConsumedClick = _mode == ActionMode.None && !MouseOverWindow && !click.isHoveringOverUI &&
+                    _gizmo.Begin(_camera, _selected, mouse);
+                return;
+            }
+            if (!click.isClick || _gizmoConsumedClick || MouseOverWindow || click.isHoveringOverUI) return;
+
             if (_mode == ActionMode.None)
             {
-                Vector3 mouse = Input.mousePosition;
-                LightEntry light = LightGizmos.Pick(_camera, _store.Lights, new Vector2(mouse.x, Screen.height - mouse.y));
+                LightEntry light = LightGizmos.Pick(_camera, _store.Lights, mouse);
                 if (light != null) Select(light);
                 return;
             }
@@ -188,11 +215,16 @@ namespace TSDynamicLights
                     if (_selected == null) break;
                     Vector3 delta = point - _selected.Position;
                     if (delta.sqrMagnitude <= 0.0001f) return;
-                    _selected.Direction = delta.normalized;
+                    _selected.Aim(delta.normalized);
                     _store.Changed();
                     break;
             }
             _mode = ActionMode.None;
+        }
+
+        private void FinishGizmo(bool cancel = false)
+        {
+            if (_gizmo.End(cancel)) _store.Changed();
         }
 
         public void RendererStatus(Camera camera, LightRenderer renderer, ShadowCache shadows)
@@ -219,7 +251,10 @@ namespace TSDynamicLights
             _window.x = Mathf.Clamp(_window.x, 0, Mathf.Max(0, Screen.width - _window.width));
             _window.y = Mathf.Clamp(_window.y, 0, Mathf.Max(0, Screen.height - _window.height));
             if (_ready && Event.current.type == EventType.Repaint)
+            {
                 LightGizmos.Draw(_camera, _store.Lights, _selected, _body);
+                if (_mode == ActionMode.None) _gizmo.Draw(_camera, _selected, _gizmoLabel);
+            }
             _window = GUILayout.Window(_windowId, _window, DrawWindow, string.Empty, _windowStyle, GUILayout.Width(_window.width));
             if (_mode != ActionMode.None && !MouseOverWindow)
             {
@@ -308,6 +343,13 @@ namespace TSDynamicLights
             if (light.Kind == LightKind.Spot &&
                 GUILayout.Button("Навести", _mode == ActionMode.Aim ? _selectedButton : _button)) Begin(ActionMode.Aim);
             GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            GizmoButton(false, "Оси перемещения");
+            GizmoButton(true, "Кольца вращения");
+            GUILayout.EndHorizontal();
+            if (_mode == ActionMode.None)
+                GUILayout.Label(_gizmo.Rotate ? "Перетащи кольцо X, Y или Z на доске." : "Перетащи стрелку X, Y или Z на доске.", _muted);
+
             light.Height = Slider("Высота", light.Height, -3f, 16f, "0.00");
             light.Range = Slider("Радиус", light.Range, 0.75f, 48f, "0.0");
             light.Intensity = Slider("Интенсивность", light.Intensity, 0f, 32f, "0.0");
@@ -320,7 +362,7 @@ namespace TSDynamicLights
                 float newYaw = Slider("Поворот", yaw, -180f, 180f, "0°");
                 float newPitch = Slider("Наклон", pitch, -89.9f, 90f, "0°");
                 if (Mathf.Abs(newYaw - yaw) > 0.01f || Mathf.Abs(newPitch - pitch) > 0.11f)
-                    light.Direction = Quaternion.Euler(newPitch, newYaw, 0f) * Vector3.forward;
+                    light.Aim(Quaternion.Euler(newPitch, newYaw, 0f) * Vector3.forward);
             }
 
             GUILayout.Space(5);
@@ -385,6 +427,23 @@ namespace TSDynamicLights
                 light.SetShadowMode(mode);
         }
 
+        private void GizmoButton(bool rotate, string label)
+        {
+            bool changed = GUI.changed;
+            if (GUILayout.Button(label, _mode == ActionMode.None && _gizmo.Rotate == rotate ? _selectedButton : _button))
+            {
+                if (ClaimTool())
+                {
+                    _notice = null;
+                    _mode = ActionMode.None;
+                    _gizmo.Rotate = rotate;
+                }
+                else
+                    _notice = "Закрой игровое меню и повтори действие.";
+            }
+            GUI.changed = changed;
+        }
+
         private float Slider(string label, float value, float min, float max, string format)
         {
             GUILayout.BeginHorizontal();
@@ -424,6 +483,7 @@ namespace TSDynamicLights
                 padding = new RectOffset(14, 14, 12, 12) };
             _header = new GUIStyle(GUI.skin.label) { font = _font, fontSize = 21, fontStyle = FontStyle.Bold };
             _body = new GUIStyle(GUI.skin.label) { font = _font, wordWrap = true };
+            _gizmoLabel = new GUIStyle(_body) { alignment = TextAnchor.MiddleCenter, fontStyle = FontStyle.Bold };
             _muted = new GUIStyle(_body) { fontSize = 12, normal = { textColor = new Color32(177, 194, 214, 255) } };
             _button = new GUIStyle(GUI.skin.button) { font = _font, fixedHeight = 27,
                 normal = { background = _card }, hover = { background = _hover }, active = { background = _accent } };

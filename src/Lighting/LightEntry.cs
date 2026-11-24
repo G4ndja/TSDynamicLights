@@ -18,6 +18,7 @@ namespace TSDynamicLights
         public bool Enabled = true;
         public Vector3 Anchor;
         public Vector3 Direction = Vector3.down;
+        public Vector3 Up;
         public float Height = 1.25f;
         public float Range = 10f;
         public float Intensity = 5f;
@@ -27,6 +28,28 @@ namespace TSDynamicLights
 
         [JsonIgnore]
         public Vector3 Position => Anchor + Vector3.up * Height;
+
+        [JsonIgnore]
+        public Quaternion Rotation
+        {
+            get
+            {
+                Vector3 up = Vector3.ProjectOnPlane(Up, Direction);
+                if (up.sqrMagnitude < 0.0001f)
+                    up = Mathf.Abs(Direction.y) < 0.999f ? Vector3.up
+                        : (Direction.y < 0f ? Vector3.forward : Vector3.back);
+                return Quaternion.LookRotation(Direction, up);
+            }
+        }
+
+        public void SetRotation(Quaternion rotation)
+        {
+            Direction = rotation * Vector3.forward;
+            Up = rotation * Vector3.up;
+        }
+
+        public void Aim(Vector3 direction) =>
+            SetRotation(Quaternion.FromToRotation(Direction, direction) * Rotation);
 
         public void SetShadowCasting(bool casts)
         {
@@ -52,6 +75,7 @@ namespace TSDynamicLights
             if (Name.Length > 48) Name = Name.Substring(0, 48);
             if (!Finite(Anchor)) Anchor = Vector3.zero;
             Direction = Finite(Direction) && Direction.sqrMagnitude > 0.0001f ? Direction.normalized : Vector3.down;
+            Up = Finite(Up) ? Vector3.ProjectOnPlane(Up, Direction).normalized : Vector3.zero;
             Height = Clamp(Height, -3f, 16f, 1.25f);
             Range = Clamp(Range, 0.75f, 48f, 10f);
             Intensity = Clamp(Intensity, 0f, 32f, 5f);

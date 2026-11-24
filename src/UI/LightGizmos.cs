@@ -59,7 +59,7 @@ namespace TSDynamicLights
             return selected;
         }
 
-        private static Rect Viewport()
+        internal static Rect Viewport()
         {
             var viewport = GUIManager.HasInstance ? GUIManager.GameViewport : null;
             if (viewport == null) return new Rect(0, 0, Screen.width, Screen.height);
@@ -71,8 +71,9 @@ namespace TSDynamicLights
         {
             Vector3 position = light.Position;
             Vector3 direction = light.Direction;
-            Vector3 right = Vector3.Cross(direction, Mathf.Abs(direction.y) > 0.97f ? Vector3.forward : Vector3.up).normalized;
-            Vector3 up = Vector3.Cross(right, direction);
+            Quaternion rotation = light.Rotation;
+            Vector3 right = rotation * Vector3.right;
+            Vector3 up = rotation * Vector3.up;
             float distance = selected ? light.Range : Mathf.Min(light.Range, 3f);
             float halfAngle = light.Angle * 0.5f * Mathf.Deg2Rad;
             Vector3 tip = position + direction * (distance * Mathf.Cos(halfAngle));
@@ -85,6 +86,7 @@ namespace TSDynamicLights
                 Segment(camera, viewport, position, tip - right * radius, 1.25f);
                 Segment(camera, viewport, position, tip + up * radius, 1.25f);
                 Segment(camera, viewport, position, tip - up * radius, 1.25f);
+                Segment(camera, viewport, tip + up * radius * 0.76f, tip + up * radius, 3f);
             }
             else
             {
@@ -117,6 +119,11 @@ namespace TSDynamicLights
             if (!Project(camera, viewport, begin, out Vector2 a) ||
                 !Project(camera, viewport, end, out Vector2 b))
                 return;
+            Line(a, b, width);
+        }
+
+        internal static void Line(Vector2 a, Vector2 b, float width)
+        {
             Vector2 delta = b - a;
             if (delta.sqrMagnitude < 0.25f) return;
             Matrix4x4 previous = GUI.matrix;

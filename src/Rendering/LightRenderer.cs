@@ -12,12 +12,17 @@ namespace TSDynamicLights.Rendering
             public readonly LightEntry Light;
             public readonly Vector4 Rect;
             public readonly float Priority;
+            public readonly float LightWeight;
+            public readonly float ShadowWeight;
 
-            public Candidate(LightEntry light, Vector4 rect, bool cached)
+            public Candidate(LightEntry light, Vector4 rect, float lightWeight, float shadowWeight, bool cached)
             {
                 Light = light;
                 Rect = rect;
-                Priority = (rect.z - rect.x) * (rect.w - rect.y) * Mathf.Sqrt(light.Intensity) * (cached ? 1.15f : 1f);
+                LightWeight = lightWeight;
+                ShadowWeight = shadowWeight;
+                Priority = (rect.z - rect.x) * (rect.w - rect.y) * Mathf.Sqrt(light.Intensity) *
+                    shadowWeight * (cached ? 1.15f : 1f);
             }
         }
 
@@ -36,15 +41,19 @@ namespace TSDynamicLights.Rendering
         private readonly MaterialPropertyBlock _properties = new MaterialPropertyBlock();
         private readonly CommandBuffer _commands = new CommandBuffer { name = "TSDynamicLights deferred lighting" };
         private readonly Material _material;
+        private readonly float _shadowDistance;
+        private readonly float _lightDistance;
         private Camera _attached;
         private IReadOnlyList<LightEntry> _lights;
         private ShadowCache _shadows;
         public int Visible => _visible.Count;
         public int Shadowed { get; private set; }
 
-        public LightRenderer(Shader shader)
+        public LightRenderer(Shader shader, float shadowDistance, float lightDistance)
         {
             _material = new Material(shader);
+            _shadowDistance = shadowDistance;
+            _lightDistance = Mathf.Max(lightDistance, shadowDistance + 4f);
             Camera.onPreRender += OnPreRender;
         }
 
@@ -64,6 +73,14 @@ namespace TSDynamicLights.Rendering
 
             // Execute shadow captures outside the main camera's rendering callback.
             // Selections come from its last render and retain their cached maps.
+            Vector3 cameraPosition = camera.transform.position;
+            for (int i = _selectedShadows.Count - 1; i >= 0; --i)
+            {
+                LightEntry light = _selectedShadows[i];
+                float limit = _shadowDistance + light.Range;
+                if ((cameraPosition - light.Position).sqrMagnitude >= limit * limit)
+                    _selectedShadows.RemoveAt(i);
+            }
             shadows.Update(_selectedShadows);
             Attach(camera);
         }
@@ -78,17 +95,27 @@ namespace TSDynamicLights.Rendering
             Shadowed = 0;
 
             GeometryUtility.CalculateFrustumPlanes(camera, _planes);
+            Vector3 cameraPosition = camera.transform.position;
             foreach (var light in _lights)
             {
                 if (!light.Enabled || light.Intensity <= 0f || light.Color.maxColorComponent <= 0f) continue;
+                float distanceSq = (cameraPosition - light.Position).sqrMagnitude;
+                float limit = _lightDistance + light.Range;
+                if (distanceSq >= limit * limit) continue;
+
                 Bounds bounds = LightVolume.Bounds(light);
                 if (!GeometryUtility.TestPlanesAABB(_planes, bounds) ||
                     !LightVolume.TryViewportBounds(camera, bounds, out Vector4 rect))
                     continue;
 
-                var candidate = new Candidate(light, rect, _shadows.HasMap(light));
+                float distance = Mathf.Max(0f, Mathf.Sqrt(distanceSq) - light.Range);
+                float lightWeight = Mathf.Clamp01((_lightDistance - distance) / Mathf.Min(12f, _lightDistance * 0.15f));
+                float shadowWeight = light.Shadows == ShadowMode.Off ? 0f
+                    : Mathf.Clamp01((_shadowDistance - distance) / Mathf.Min(8f, _shadowDistance * 0.15f));
+                var candidate = new Candidate(light, rect, lightWeight, shadowWeight,
+                    shadowWeight > 0f && _shadows.HasMap(light));
                 _visible.Add(candidate);
-                if (light.Shadows != ShadowMode.Off) _shadowCandidates.Add(candidate);
+                if (shadowWeight > 0f) _shadowCandidates.Add(candidate);
             }
 
             if (_visible.Count == 0) return;
@@ -112,15 +139,15 @@ namespace TSDynamicLights.Rendering
                 Vector3 dir = light.Direction;
                 var color = linear ? light.Color.linear : light.Color;
                 float cos = light.Kind == LightKind.Spot ? Mathf.Cos(light.Angle * 0.5f * Mathf.Deg2Rad) : -2f;
-                var map = light.Shadows == ShadowMode.Off ? null : _shadows.Map(light);
+                var map = item.ShadowWeight > 0f ? _shadows.Map(light) : null;
                 if (map != null) Shadowed++;
                 _properties.Clear();
                 _properties.SetVector(RectId, item.Rect);
                 _properties.SetVector(PositionId, new Vector4(pos.x, pos.y, pos.z, light.Range));
                 _properties.SetVector(DirectionId, new Vector4(dir.x, dir.y, dir.z, cos));
-                _properties.SetVector(ColorId, new Vector4(color.r, color.g, color.b, light.Intensity));
+                _properties.SetVector(ColorId, new Vector4(color.r, color.g, color.b, light.Intensity * item.LightWeight));
                 _properties.SetVector(ShadowId, new Vector4(map == null ? 0 : (int)light.Shadows,
-                    1f / _shadows.Resolution, light.EmitterRadius, 0f));
+                    1f / _shadows.Resolution, light.EmitterRadius, 1f - item.ShadowWeight));
                 if (map != null) _properties.SetTexture(ShadowMapId, map);
                 _commands.DrawProcedural(Matrix4x4.identity, _material, 0, MeshTopology.Triangles, 6, 1, _properties);
             }

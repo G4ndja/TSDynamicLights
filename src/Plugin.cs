@@ -14,7 +14,7 @@ namespace TSDynamicLights
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
-        public const string Version = "0.1.1";
+        public const string Version = "0.1.2";
         private ConfigEntry<KeyCode> _menuKey;
         private BoardLightStore _store;
         private LightEditor _editor;
@@ -30,6 +30,12 @@ namespace TSDynamicLights
                 "Число одновременно видимых источников с тенями.", new AcceptableValueRange<int>(1, 12)));
             var resolution = Config.Bind("Тени", "Resolution", 512, new ConfigDescription(
                 "Разрешение грани карты теней.", new AcceptableValueList<int>(256, 512, 1024)));
+            var shadowDistance = Config.Bind("DistanceLOD", "ShadowDistance", 64f, new ConfigDescription(
+                "Расстояние от камеры до границы радиуса источника, после которого тени отключаются.",
+                new AcceptableValueRange<float>(4f, 256f)));
+            var lightDistance = Config.Bind("DistanceLOD", "LightDistance", 120f, new ConfigDescription(
+                "Расстояние от камеры до границы радиуса источника, после которого свет отключается.",
+                new AcceptableValueRange<float>(8f, 512f)));
             _store = new BoardLightStore(Path.Combine(Paths.ConfigPath, "TSDynamicLights", "boards"), Logger);
             _editor = new LightEditor(_store, Logger);
             _shadows = new ShadowCache(budget.Value, resolution.Value, Logger);
@@ -40,7 +46,7 @@ namespace TSDynamicLights
                 _bundle = AssetBundle.LoadFromStream(stream);
                 var shader = _bundle?.LoadAsset<Shader>("Assets/Shaders/DynamicLights.shader");
                 if (shader == null || !shader.isSupported) throw new InvalidDataException("Deferred lighting shader unavailable.");
-                _renderer = new LightRenderer(shader);
+                _renderer = new LightRenderer(shader, shadowDistance.Value, lightDistance.Value);
                 Logger.LogInfo($"TSDynamicLights {Version} initialized. Open with {_menuKey.Value}.");
             }
             catch (Exception ex)
@@ -51,7 +57,7 @@ namespace TSDynamicLights
 
         private void LateUpdate()
         {
-            _store.Tick();
+            if (!_editor.DraggingGizmo) _store.Tick();
             bool ready = BoardSessionManager.InBoard && BoardSessionManager.CurrentBoardInfo.IsValid &&
                 BoardSessionManager.BoardPresentation != null && CameraController.HasInstance;
             Guid current = ready ? (Guid)BoardSessionManager.CurrentBoardInfo.Id.Value : Guid.Empty;
@@ -82,6 +88,11 @@ namespace TSDynamicLights
         }
 
         private void OnGUI() => _editor?.Draw();
+
+        private void OnApplicationFocus(bool focus)
+        {
+            if (!focus) _editor?.OnFocusLost();
+        }
 
         private void OnDestroy()
         {
