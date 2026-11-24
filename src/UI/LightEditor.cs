@@ -23,6 +23,7 @@ namespace TSDynamicLights
         private string _hex = string.Empty;
         private string _notice;
         private string _renderStatus;
+        private Camera _camera;
         private GameObject _toolObject;
         private LightPlacementTool _tool;
         private BoardTool _previousTool;
@@ -149,7 +150,14 @@ namespace TSDynamicLights
 
         public void BoardClick(CameraController.CameraClickEvent click)
         {
-            if (!_ready || _mode == ActionMode.None || !CameraController.HasInstance) return;
+            if (!_ready || !CameraController.HasInstance) return;
+            if (_mode == ActionMode.None)
+            {
+                Vector3 mouse = Input.mousePosition;
+                LightEntry light = LightGizmos.Pick(_camera, _store.Lights, new Vector2(mouse.x, Screen.height - mouse.y));
+                if (light != null) Select(light);
+                return;
+            }
             Vector3 point = click.buildPlanePoint;
             try
             {
@@ -189,6 +197,7 @@ namespace TSDynamicLights
 
         public void RendererStatus(Camera camera, LightRenderer renderer, ShadowCache shadows)
         {
+            _camera = camera;
             if (!_open) return;
             if (camera == null) { _renderStatus = "Открой доску, чтобы настроить свет."; return; }
             if (camera.actualRenderingPath != RenderingPath.DeferredShading)
@@ -209,6 +218,8 @@ namespace TSDynamicLights
             _window.height = Mathf.Clamp(Screen.height - 100, 390, 680);
             _window.x = Mathf.Clamp(_window.x, 0, Mathf.Max(0, Screen.width - _window.width));
             _window.y = Mathf.Clamp(_window.y, 0, Mathf.Max(0, Screen.height - _window.height));
+            if (_ready && Event.current.type == EventType.Repaint)
+                LightGizmos.Draw(_camera, _store.Lights, _selected, _body);
             _window = GUILayout.Window(_windowId, _window, DrawWindow, string.Empty, _windowStyle, GUILayout.Width(_window.width));
             if (_mode != ActionMode.None && !MouseOverWindow)
             {
@@ -291,6 +302,8 @@ namespace TSDynamicLights
             GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Найти", _button) && CameraController.HasInstance)
+                CameraController.LookAtTarget(light.Position);
             if (GUILayout.Button("Переместить", _mode == ActionMode.Move ? _selectedButton : _button)) Begin(ActionMode.Move);
             if (light.Kind == LightKind.Spot &&
                 GUILayout.Button("Навести", _mode == ActionMode.Aim ? _selectedButton : _button)) Begin(ActionMode.Aim);
@@ -332,14 +345,18 @@ namespace TSDynamicLights
             GUILayout.EndHorizontal();
 
             GUILayout.Space(5);
-            GUILayout.Label("Тени", _body);
-            GUILayout.BeginHorizontal();
-            ShadowButton(light, ShadowMode.Off, "Выкл.");
-            ShadowButton(light, ShadowMode.Hard, "Карта");
-            ShadowButton(light, ShadowMode.Pcss, "PCSS");
-            GUILayout.EndHorizontal();
-            if (light.Shadows == ShadowMode.Pcss)
-                light.EmitterRadius = Slider("Размер источника", light.EmitterRadius, 0.03f, 0.9f, "0.00");
+            bool castsShadows = light.Shadows != ShadowMode.Off;
+            bool cast = GUILayout.Toggle(castsShadows, "Отбрасывает тени");
+            if (cast != castsShadows) light.SetShadowCasting(cast);
+            if (cast)
+            {
+                GUILayout.BeginHorizontal();
+                ShadowButton(light, ShadowMode.Hard, "Карта");
+                ShadowButton(light, ShadowMode.Pcss, "PCSS");
+                GUILayout.EndHorizontal();
+                if (light.Shadows == ShadowMode.Pcss)
+                    light.EmitterRadius = Slider("Размер источника", light.EmitterRadius, 0.03f, 0.9f, "0.00");
+            }
 
             GUILayout.Space(8);
             if (_confirmRemove)
@@ -365,7 +382,7 @@ namespace TSDynamicLights
         private void ShadowButton(LightEntry light, ShadowMode mode, string label)
         {
             if (GUILayout.Button(label, light.Shadows == mode ? _selectedButton : _button))
-                light.Shadows = mode;
+                light.SetShadowMode(mode);
         }
 
         private float Slider(string label, float value, float min, float max, string format)

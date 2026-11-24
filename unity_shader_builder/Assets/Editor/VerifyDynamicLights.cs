@@ -86,6 +86,38 @@ public static class VerifyDynamicLights
                 if (shade > 0.08f && shade < 0.92f) ++softPixels;
             }
             Assert(softPixels > 20, "PCSS did not produce a penumbra");
+            Vector3 litPoint = new Vector3(1.6f, 0f, 0.3f);
+            Vector3 edgePoint = new Vector3(0.75f, 0f, 0.03f);
+            camera.nearClipPlane = 0.015f;
+            camera.farClipPlane = 420f;
+            float maxDrift = 0f;
+            float referenceEdge = -1f;
+            foreach (float distance in new[] { 12f, 65f, 150f, 240f })
+            {
+                var pan = new Vector3(-0.3f + distance * 0.004f, distance, 0.5f);
+                camera.transform.SetPositionAndRotation(pan, Quaternion.Euler(90f, 24f, 0f));
+                camera.fieldOfView = 2f * Mathf.Atan(4f / distance) * Mathf.Rad2Deg;
+                SetLight(light, 9f, Vector3.down, -2f, 0);
+                var direct = Render();
+                SetLight(light, 9f, Vector3.down, -2f, 2);
+                var moved = Render();
+                float Visibility(Vector3 point)
+                {
+                    float gain = Tap(direct, point).r;
+                    Assert(gain > 0.2f, $"Camera projection missed the reference floor at {distance} units");
+                    return Tap(moved, point).r / gain;
+                }
+                float centre = Visibility(Vector3.zero);
+                float lit = Visibility(litPoint);
+                float edge = Visibility(edgePoint);
+                if (referenceEdge < 0f) referenceEdge = edge;
+                maxDrift = Mathf.Max(maxDrift, Mathf.Abs(referenceEdge - edge));
+                Assert(centre < 0.02f && lit > 0.98f && maxDrift < 0.12f,
+                    $"World shadow shifted during camera pan or zoom at {distance}: {centre}, {lit}, edge {edge} vs {referenceEdge}");
+            }
+            Assert(referenceEdge > 0.02f && referenceEdge < 0.98f, $"Pan/zoom test did not sample a penumbra: {referenceEdge}");
+            Debug.Log($"Dynamic Lights pan/zoom passed up to 240 units, max edge visibility drift {maxDrift:F4}.");
+
             Debug.Log($"Dynamic Lights GPU checks passed: point range, color, spotlight aim, blocker shadow and {softPixels} PCSS penumbra pixels.");
 
             float RedGain(Color[] data, Vector3 pos) => (Tap(data, pos) - Tap(baseline, pos)).r;
@@ -109,7 +141,7 @@ public static class VerifyDynamicLights
         {
             commands.Clear();
             commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            commands.SetGlobalMatrix("_DLInvProj", camera.projectionMatrix.inverse);
+            commands.SetGlobalMatrix("_DLInvProj", GL.GetGPUProjectionMatrix(camera.projectionMatrix, false).inverse);
             commands.SetGlobalMatrix("_DLCameraToWorld", camera.cameraToWorldMatrix);
             properties.SetVector("_DLRect", new Vector4(0f, 0f, 1f, 1f));
             properties.SetVector("_DLPositionRange", new Vector4(pos.x, pos.y, pos.z, range));

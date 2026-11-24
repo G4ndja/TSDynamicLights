@@ -55,7 +55,7 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        public void Render(Camera camera, Vector3 eye, float range, RenderTexture target, Mesh floor, Material floorMaterial, int faceMask, bool hasGeometry)
+        public void Render(Camera camera, Vector3 eye, float range, RenderTexture target, Mesh floor, Material floorMaterial, int faceMask, bool hasGeometry, MiniatureCasters minis, LightEntry light)
         {
             _floor.Clear();
             if (floor != null)
@@ -63,6 +63,8 @@ namespace TSDynamicLights.Rendering
                 _floor.DrawMesh(floor, Matrix4x4.TRS(new Vector3(eye.x, -0.5f, eye.z), Quaternion.identity,
                     new Vector3(range * 4f, 1f, range * 4f)), floorMaterial, 0, 0);
             }
+
+            minis?.Record(_floor, light, floorMaterial);
 
             if (!UsesCamera)
             {
@@ -82,7 +84,7 @@ namespace TSDynamicLights.Rendering
                     try
                     {
                         if (!camera.RenderToCubemap(target, 1 << face))
-                            throw new InvalidOperationException("Rendering the FoV cubemap face failed.");
+                            throw new InvalidOperationException("Rendering the shadow cubemap face failed.");
                     }
                     finally { camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor); }
                 }

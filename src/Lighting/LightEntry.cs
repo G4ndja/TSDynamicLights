@@ -14,6 +14,7 @@ namespace TSDynamicLights
         public string Name;
         public LightKind Kind;
         public ShadowMode Shadows = ShadowMode.Pcss;
+        public ShadowMode PreferredShadowMode = ShadowMode.Pcss;
         public bool Enabled = true;
         public Vector3 Anchor;
         public Vector3 Direction = Vector3.down;
@@ -26,6 +27,23 @@ namespace TSDynamicLights
 
         [JsonIgnore]
         public Vector3 Position => Anchor + Vector3.up * Height;
+
+        public void SetShadowCasting(bool casts)
+        {
+            if (casts)
+                Shadows = PreferredShadowMode == ShadowMode.Hard ? ShadowMode.Hard : ShadowMode.Pcss;
+            else if (Shadows != ShadowMode.Off)
+            {
+                PreferredShadowMode = Shadows;
+                Shadows = ShadowMode.Off;
+            }
+        }
+
+        public void SetShadowMode(ShadowMode mode)
+        {
+            PreferredShadowMode = mode;
+            Shadows = mode;
+        }
 
         public void Normalize()
         {
@@ -42,6 +60,10 @@ namespace TSDynamicLights
             Color = new Color(Clamp(Color.r, 0f, 1f, 1f), Clamp(Color.g, 0f, 1f, 1f), Clamp(Color.b, 0f, 1f, 1f));
             if (Kind != LightKind.Spot) Kind = LightKind.Point;
             if (Shadows < ShadowMode.Off || Shadows > ShadowMode.Pcss) Shadows = ShadowMode.Hard;
+            if (Shadows != ShadowMode.Off)
+                PreferredShadowMode = Shadows;
+            else if (PreferredShadowMode != ShadowMode.Hard)
+                PreferredShadowMode = ShadowMode.Pcss;
         }
 
         private static float Clamp(float value, float min, float max, float initial) =>

@@ -48,7 +48,7 @@ namespace TSDynamicLights.Rendering
         public bool UsesCamera => _draw.UsesCamera;
 
         public void Capture(BoardPresentation board, Camera camera, LightEntry light,
-            RenderTexture target, Material occluder, Mesh floor, Material floorMaterial)
+            RenderTexture target, Material occluder, Mesh floor, Material floorMaterial, MiniatureCasters minis = null)
         {
             Vector3 eye = light.Position;
             float range = light.Range;
@@ -77,7 +77,7 @@ namespace TSDynamicLights.Rendering
             }
             if (total == 0)
             {
-                _draw.Render(camera, eye, range, target, floor, floorMaterial, faces, false);
+                _draw.Render(camera, eye, range, target, floor, floorMaterial, faces, false, minis, light);
                 return;
             }
 
@@ -102,7 +102,7 @@ namespace TSDynamicLights.Rendering
             _cull.SetVector(EyePosition, new Vector4(eye.x, eye.y, eye.z, 1f));
             _cull.SetInt(FaceStride, total);
             foreach (var zone in _visible) zone.Cull(_kernel, _cull, null);
-            _draw.Render(camera, eye, range, target, floor, floorMaterial, faces, true);
+            _draw.Render(camera, eye, range, target, floor, floorMaterial, faces, true, minis, light);
         }
 
         private bool CountsChanged(int meshCount)

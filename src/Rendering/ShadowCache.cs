@@ -20,12 +20,16 @@ namespace TSDynamicLights.Rendering
             public float Angle;
             public LightKind Kind;
             public bool Dirty;
+            public bool MiniatureDirty;
             public bool Ready;
+            public int LastUsedFrame;
+            public int LastCaptureFrame;
+            public float NextMiniatureCapture;
 
             public bool Matches(LightEntry light) => Position == light.Position && Range == light.Range &&
                 Kind == light.Kind && (Kind == LightKind.Point || (Direction == light.Direction && Angle == light.Angle));
 
-            public void CaptureState(LightEntry light)
+            public void CaptureState(LightEntry light, float now)
             {
                 Position = light.Position;
                 Range = light.Range;
@@ -33,6 +37,9 @@ namespace TSDynamicLights.Rendering
                 Angle = light.Angle;
                 Kind = light.Kind;
                 Dirty = false;
+                MiniatureDirty = false;
+                LastCaptureFrame = Time.frameCount;
+                NextMiniatureCapture = now + 1f / 30f;
                 Ready = true;
             }
         }
@@ -47,6 +54,8 @@ namespace TSDynamicLights.Rendering
         private Material _occluder, _floorMaterial;
         private Mesh _floor;
         private bool _failed;
+        private readonly MiniatureCasters _minis = new MiniatureCasters();
+        private readonly Action<Bounds> _miniatureChanged;
 
         public int Capacity => _slots.Length;
         public int Resolution => _resolution;
@@ -56,6 +65,7 @@ namespace TSDynamicLights.Rendering
         {
             _resolution = resolution;
             _log = log;
+            _miniatureChanged = MiniatureChanged;
             _slots = new Slot[capacity];
             for (int i = 0; i < _slots.Length; ++i) _slots[i] = new Slot();
         }
@@ -66,6 +76,7 @@ namespace TSDynamicLights.Rendering
             if (_board != null) _board.OnZoneHasPresented -= ZoneChanged;
             _capture?.Dispose();
             _capture = null;
+            _minis.Dispose();
             _board = board;
             _failed = false;
             foreach (var slot in _slots)
@@ -78,31 +89,22 @@ namespace TSDynamicLights.Rendering
 
         public void Update(IReadOnlyList<LightEntry> selected)
         {
-            if (_board == null || _failed) return;
-            foreach (var slot in _slots)
-            {
-                if (slot.Owner == null || Contains(selected, slot.Owner)) continue;
-                slot.Owner = null;
-                slot.Ready = false;
-            }
+            if (_board == null || _failed || selected.Count == 0 ||
+                !CameraController.HasInstance || !ViewPointManager.HasInstance) return;
 
-            // Bind all selected lights, then refresh only the highest priority dirty map.
+            float now = Time.unscaledTime;
+            _minis.Update(_miniatureChanged, now);
             Slot next = null;
             foreach (var light in selected)
             {
-                Slot slot = Find(light);
-                if (slot == null)
-                {
-                    foreach (var candidate in _slots)
-                    {
-                        if (candidate.Owner != null) continue;
-                        candidate.Owner = light;
-                        candidate.Ready = false;
-                        slot = candidate;
-                        break;
-                    }
-                }
-                if (slot != null && (slot.Dirty || !slot.Ready || !slot.Matches(light)) && next == null)
+                if (!light.Enabled || light.Shadows == ShadowMode.Off) continue;
+                Slot slot = Find(light) ?? Assign(light, selected);
+                if (slot == null) continue;
+                slot.LastUsedFrame = Time.frameCount;
+                bool invalid = !slot.Ready || !slot.Matches(light);
+                if (!invalid && !slot.Dirty && !(slot.MiniatureDirty && now >= slot.NextMiniatureCapture))
+                    continue;
+                if (next == null || slot.LastCaptureFrame < next.LastCaptureFrame)
                     next = slot;
             }
             if (next == null) return;
@@ -132,8 +134,8 @@ namespace TSDynamicLights.Rendering
                 else
                     Render();
 
-                next.CaptureState(light);
-                void Render() => _capture.Capture(_board, _camera, light, next.Cube, _occluder, _floor, _floorMaterial);
+                next.CaptureState(light, now);
+                void Render() => _capture.Capture(_board, _camera, light, next.Cube, _occluder, _floor, _floorMaterial, _minis);
             }
             catch (Exception ex)
             {
@@ -150,6 +152,23 @@ namespace TSDynamicLights.Rendering
             return slot != null && slot.Ready && slot.Matches(light) ? slot.Cube : null;
         }
 
+        private Slot Assign(LightEntry light, IReadOnlyList<LightEntry> selected)
+        {
+            Slot candidate = null;
+            foreach (var slot in _slots)
+            {
+                if (slot.Owner == null) { candidate = slot; break; }
+                if (Contains(selected, slot.Owner)) continue;
+                if (candidate == null || slot.LastUsedFrame < candidate.LastUsedFrame)
+                    candidate = slot;
+            }
+            if (candidate == null) return null;
+            candidate.Owner = light;
+            candidate.Ready = false;
+            candidate.LastCaptureFrame = -1;
+            return candidate;
+        }
+
         private Slot Find(LightEntry light)
         {
             foreach (var slot in _slots)
@@ -162,6 +181,13 @@ namespace TSDynamicLights.Rendering
             foreach (var item in lights)
                 if (ReferenceEquals(item, light)) return true;
             return false;
+        }
+
+        private void MiniatureChanged(Bounds bounds)
+        {
+            foreach (var slot in _slots)
+                if (slot.Owner != null && bounds.Intersects(LightVolume.Bounds(slot.Owner)))
+                    slot.MiniatureDirty = true;
         }
 
         private void ZoneChanged(ZonePresentation zone)

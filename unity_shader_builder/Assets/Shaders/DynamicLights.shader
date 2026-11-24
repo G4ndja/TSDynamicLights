@@ -49,10 +49,10 @@ Shader "Hidden/TSDynamicLights/Deferred"
 
             float3 ReconstructWorld(float2 ndc, float depth)
             {
-                #if defined(UNITY_REVERSED_Z)
-                    depth = 1.0 - depth;
+                #if !defined(UNITY_REVERSED_Z)
+                    depth = lerp(UNITY_NEAR_CLIP_VALUE, 1.0, depth);
                 #endif
-                float4 view = mul(_DLInvProj, float4(ndc, depth * 2.0 - 1.0, 1.0));
+                float4 view = mul(_DLInvProj, float4(ndc, depth, 1.0));
                 return mul(_DLCameraToWorld, float4(view.xyz / view.w, 1.0)).xyz;
             }
 
