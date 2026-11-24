@@ -1,0 +1,437 @@
+using System;
+using System.Reflection;
+using BepInEx.Logging;
+using TSDynamicLights.Rendering;
+using UnityEngine;
+
+namespace TSDynamicLights
+{
+    internal sealed class LightEditor : IDisposable
+    {
+        private enum ActionMode { None, Point, Spot, Move, Aim }
+
+        private static readonly MethodInfo SwitchTool = typeof(BoardToolManager).GetMethod("SwitchToTool",
+            BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(BoardTool), typeof(BoardToolManager.Type) }, null);
+        private readonly BoardLightStore _store;
+        private readonly ManualLogSource _log;
+        private readonly int _windowId = "TSDynamicLights.Editor".GetHashCode();
+        private Rect _window = new Rect(24, 85, 402, 634);
+        private Vector2 _listScroll, _editorScroll;
+        private bool _open, _ready, _confirmRemove;
+        private ActionMode _mode;
+        private LightEntry _selected;
+        private string _hex = string.Empty;
+        private string _notice;
+        private string _renderStatus;
+        private GameObject _toolObject;
+        private LightPlacementTool _tool;
+        private BoardTool _previousTool;
+        private GUIStyle _header, _body, _muted, _button, _selectedButton, _field;
+        private Font _font;
+        private Texture2D _panel, _card, _accent, _hover;
+        private GUIStyle _windowStyle, _cardStyle;
+
+        public LightEditor(BoardLightStore store, ManualLogSource log)
+        {
+            _store = store;
+            _log = log;
+        }
+
+        public bool MouseOverWindow
+        {
+            get
+            {
+                Vector3 cursor = Input.mousePosition;
+                return _open && _window.Contains(new Vector2(cursor.x, Screen.height - cursor.y));
+            }
+        }
+
+        public void Toggle(bool boardAvailable)
+        {
+            if (_open) { Close(); return; }
+            _open = true;
+            if (boardAvailable) ClaimTool();
+        }
+
+        public void SetBoardAvailable(bool ready)
+        {
+            if (!_ready && ready && _open) ClaimTool();
+            _ready = ready;
+            if (_open && ready && Input.GetKeyDown(KeyCode.Escape)) Back();
+        }
+
+        public void OnBoardChanged()
+        {
+            ReleaseTool();
+            Select(null);
+            _mode = ActionMode.None;
+            _notice = null;
+        }
+
+        private void Close()
+        {
+            _open = false;
+            _mode = ActionMode.None;
+            ReleaseTool();
+        }
+
+        internal void Back()
+        {
+            if (_mode != ActionMode.None) _mode = ActionMode.None;
+            else Close();
+        }
+
+        internal void OnToolEnded()
+        {
+            _mode = ActionMode.None;
+            _open = false;
+        }
+
+        private bool ClaimTool()
+        {
+            if (_tool != null && _tool.IsActiveTool) return true;
+            if (!BoardToolManager.HasInstance || SwitchTool == null) return false;
+            try
+            {
+                var manager = BoardToolManager.Instance;
+                BoardTool current = BoardToolManager.CurrentTool;
+                if (current == null || !current.CanSwitchAwayFromThisTool() || BoardToolManager.IsUIExpanded)
+                    return false;
+                if (_tool == null)
+                {
+                    _toolObject = new GameObject("Dynamic Lights placement tool") { hideFlags = HideFlags.HideAndDontSave };
+                    _toolObject.transform.SetParent(manager.transform, false);
+                    _tool = _toolObject.AddComponent<LightPlacementTool>();
+                    _tool.Editor = this;
+                }
+                _previousTool = current;
+                manager.SwitchToTool<LightPlacementTool>();
+                return _tool.IsActiveTool;
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning($"Could not open the lighting placement tool: {ex.Message}");
+                return false;
+            }
+        }
+
+        private void ReleaseTool()
+        {
+            if (_tool != null && BoardToolManager.HasInstance && _tool.IsActiveTool)
+            {
+                var manager = BoardToolManager.Instance;
+                try
+                {
+                    if (_previousTool != null)
+                        SwitchTool.Invoke(manager, new object[] { _previousTool, BoardToolManager.Type.Normal });
+                    else
+                        manager.SwitchToTool<DefaultBoardTool>();
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning($"Could not restore the previous board tool: {ex.Message}");
+                }
+            }
+            _previousTool = null;
+        }
+
+        private void Begin(ActionMode mode)
+        {
+            if (!_ready || !_store.Ready) return;
+            if (!ClaimTool())
+            {
+                _notice = "Закрой игровое меню и повтори действие.";
+                return;
+            }
+            _notice = null;
+            _mode = _mode == mode ? ActionMode.None : mode;
+        }
+
+        public void BoardClick(CameraController.CameraClickEvent click)
+        {
+            if (!_ready || _mode == ActionMode.None || !CameraController.HasInstance) return;
+            Vector3 point = click.buildPlanePoint;
+            try
+            {
+                if (CameraController.Raycast.GetRayPointOnPlaceables(out var hit, false))
+                    point = hit.GetTargetPosition();
+            }
+            catch (Exception)
+            {
+                _notice = "Поверхность сейчас недоступна. Выбери другую точку.";
+                return;
+            }
+
+            switch (_mode)
+            {
+                case ActionMode.Point:
+                case ActionMode.Spot:
+                    var light = _store.Add(_mode == ActionMode.Spot ? LightKind.Spot : LightKind.Point, point);
+                    if (light == null) return;
+                    Select(light);
+                    _mode = light.Kind == LightKind.Spot ? ActionMode.Aim : ActionMode.None;
+                    return;
+                case ActionMode.Move:
+                    if (_selected == null) break;
+                    _selected.Anchor = point;
+                    _store.Changed();
+                    break;
+                case ActionMode.Aim:
+                    if (_selected == null) break;
+                    Vector3 delta = point - _selected.Position;
+                    if (delta.sqrMagnitude <= 0.0001f) return;
+                    _selected.Direction = delta.normalized;
+                    _store.Changed();
+                    break;
+            }
+            _mode = ActionMode.None;
+        }
+
+        public void RendererStatus(Camera camera, LightRenderer renderer, ShadowCache shadows)
+        {
+            if (!_open) return;
+            if (camera == null) { _renderStatus = "Открой доску, чтобы настроить свет."; return; }
+            if (camera.actualRenderingPath != RenderingPath.DeferredShading)
+            {
+                _renderStatus = "Свету нужен отложенный рендер доски (Deferred).";
+                return;
+            }
+            if (renderer == null) { _renderStatus = "Шейдер освещения недоступен."; return; }
+            _renderStatus = shadows.Available
+                ? $"В кадре: {renderer.Visible}     С тенями: {renderer.Shadowed} / {shadows.Capacity}"
+                : $"В кадре: {renderer.Visible}     Карты теней недоступны";
+        }
+
+        public void Draw()
+        {
+            if (!_open) return;
+            SetupStyles();
+            _window.height = Mathf.Clamp(Screen.height - 100, 390, 680);
+            _window.x = Mathf.Clamp(_window.x, 0, Mathf.Max(0, Screen.width - _window.width));
+            _window.y = Mathf.Clamp(_window.y, 0, Mathf.Max(0, Screen.height - _window.height));
+            _window = GUILayout.Window(_windowId, _window, DrawWindow, string.Empty, _windowStyle, GUILayout.Width(_window.width));
+            if (_mode != ActionMode.None && !MouseOverWindow)
+            {
+                Vector3 cursor = Input.mousePosition;
+                var target = new Rect(cursor.x + 15, Screen.height - cursor.y + 10, 160, 26);
+                GUI.Label(target, _mode == ActionMode.Aim ? "⊕  Цель луча" : "⊕  Точка установки", _body);
+            }
+        }
+
+        private void DrawWindow(int id)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Освещение", _header);
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button("×", _button, GUILayout.Width(29))) Close();
+            GUILayout.EndHorizontal();
+            GUILayout.Space(3);
+            GUILayout.Label(_renderStatus ?? string.Empty, _muted);
+            GUILayout.Space(11);
+            if (!_ready)
+            {
+                GUI.DragWindow(new Rect(0, 0, _window.width - 42, 38));
+                return;
+            }
+
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("+ Точечный", _mode == ActionMode.Point ? _selectedButton : _button)) Begin(ActionMode.Point);
+            if (GUILayout.Button("+ Прожектор", _mode == ActionMode.Spot ? _selectedButton : _button)) Begin(ActionMode.Spot);
+            GUILayout.EndHorizontal();
+            string hint = _mode switch
+            {
+                ActionMode.Point or ActionMode.Spot => "ЛКМ по поверхности, чтобы поставить свет. Esc — отмена.",
+                ActionMode.Move => "ЛКМ по новой точке установки. Esc — отмена.",
+                ActionMode.Aim => "ЛКМ по цели прожектора. Esc — выйти из наведения.",
+                _ => null
+            };
+            if (hint != null || _notice != null || _store.Error != null)
+                GUILayout.Label(_store.Error ?? _notice ?? hint, _body);
+
+            GUILayout.Space(8);
+            if (_store.Lights.Count != 0)
+            {
+                _listScroll = GUILayout.BeginScrollView(_listScroll, GUILayout.Height(Mathf.Min(134, 31 * _store.Lights.Count + 6)));
+                foreach (var light in _store.Lights)
+                {
+                    GUILayout.BeginHorizontal();
+                    DrawSwatch(light.Color);
+                    string label = light.Enabled ? light.Name : light.Name + " · выкл.";
+                    if (GUILayout.Button(label, ReferenceEquals(light, _selected) ? _selectedButton : _button))
+                    {
+                        Select(light);
+                        _mode = ActionMode.None;
+                    }
+                    GUILayout.EndHorizontal();
+                }
+                GUILayout.EndScrollView();
+            }
+            else
+            {
+                GUILayout.Label("На доске пока нет светильников.", _muted);
+            }
+
+            if (_selected != null)
+            {
+                GUILayout.Space(9);
+                _editorScroll = GUILayout.BeginScrollView(_editorScroll);
+                DrawInspector(_selected);
+                GUILayout.EndScrollView();
+            }
+            GUI.DragWindow(new Rect(0, 0, _window.width - 42, 38));
+        }
+
+        private void DrawInspector(LightEntry light)
+        {
+            GUILayout.BeginVertical(_cardStyle);
+            GUI.changed = false;
+            GUILayout.BeginHorizontal();
+            light.Name = GUILayout.TextField(light.Name, 48, _field);
+            light.Enabled = GUILayout.Toggle(light.Enabled, "Вкл.", GUILayout.Width(58));
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Переместить", _mode == ActionMode.Move ? _selectedButton : _button)) Begin(ActionMode.Move);
+            if (light.Kind == LightKind.Spot &&
+                GUILayout.Button("Навести", _mode == ActionMode.Aim ? _selectedButton : _button)) Begin(ActionMode.Aim);
+            GUILayout.EndHorizontal();
+            light.Height = Slider("Высота", light.Height, -3f, 16f, "0.00");
+            light.Range = Slider("Радиус", light.Range, 0.75f, 48f, "0.0");
+            light.Intensity = Slider("Интенсивность", light.Intensity, 0f, 32f, "0.0");
+            if (light.Kind == LightKind.Spot)
+            {
+                light.Angle = Slider("Угол луча", light.Angle, 12f, 120f, "0°");
+                var dir = light.Direction;
+                float yaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
+                float pitch = -Mathf.Asin(Mathf.Clamp(dir.y, -1f, 1f)) * Mathf.Rad2Deg;
+                float newYaw = Slider("Поворот", yaw, -180f, 180f, "0°");
+                float newPitch = Slider("Наклон", pitch, -89.9f, 90f, "0°");
+                if (Mathf.Abs(newYaw - yaw) > 0.01f || Mathf.Abs(newPitch - pitch) > 0.11f)
+                    light.Direction = Quaternion.Euler(newPitch, newYaw, 0f) * Vector3.forward;
+            }
+
+            GUILayout.Space(5);
+            GUILayout.Label("Цвет", _body);
+            var color = light.Color;
+            light.Color = new Color(Slider("R", color.r, 0f, 1f, "0.00"), Slider("G", color.g, 0f, 1f, "0.00"),
+                Slider("B", color.b, 0f, 1f, "0.00"));
+            if (light.Color != color) _hex = ColorUtility.ToHtmlStringRGB(light.Color);
+            GUILayout.BeginHorizontal();
+            DrawSwatch(light.Color);
+            _hex = GUILayout.TextField(_hex, 7, _field);
+            if (GUILayout.Button("Задать HEX", _button, GUILayout.Width(106)))
+            {
+                if (ColorUtility.TryParseHtmlString(_hex.StartsWith("#") ? _hex : "#" + _hex, out Color parsed))
+                {
+                    light.Color = parsed;
+                    _notice = null;
+                }
+                else
+                    _notice = "Цвет должен быть в формате RRGGBB.";
+            }
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(5);
+            GUILayout.Label("Тени", _body);
+            GUILayout.BeginHorizontal();
+            ShadowButton(light, ShadowMode.Off, "Выкл.");
+            ShadowButton(light, ShadowMode.Hard, "Карта");
+            ShadowButton(light, ShadowMode.Pcss, "PCSS");
+            GUILayout.EndHorizontal();
+            if (light.Shadows == ShadowMode.Pcss)
+                light.EmitterRadius = Slider("Размер источника", light.EmitterRadius, 0.03f, 0.9f, "0.00");
+
+            GUILayout.Space(8);
+            if (_confirmRemove)
+            {
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Удалить светильник", _button))
+                {
+                    _store.Remove(light);
+                    Select(null);
+                    _mode = ActionMode.None;
+                }
+                if (GUILayout.Button("Отмена", _button)) _confirmRemove = false;
+                GUILayout.EndHorizontal();
+            }
+            else if (GUILayout.Button("Удалить…", _button))
+                _confirmRemove = true;
+
+            if (GUI.changed && _selected == light)
+                _store.Changed();
+            GUILayout.EndVertical();
+        }
+
+        private void ShadowButton(LightEntry light, ShadowMode mode, string label)
+        {
+            if (GUILayout.Button(label, light.Shadows == mode ? _selectedButton : _button))
+                light.Shadows = mode;
+        }
+
+        private float Slider(string label, float value, float min, float max, string format)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(label, _body, GUILayout.Width(119));
+            float result = GUILayout.HorizontalSlider(value, min, max);
+            GUILayout.Label(result.ToString(format), _muted, GUILayout.Width(37));
+            GUILayout.EndHorizontal();
+            return result;
+        }
+
+        private void Select(LightEntry light)
+        {
+            _selected = light;
+            _editorScroll = Vector2.zero;
+            _confirmRemove = false;
+            _hex = light == null ? string.Empty : ColorUtility.ToHtmlStringRGB(light.Color);
+        }
+
+        private static void DrawSwatch(Color color)
+        {
+            Rect rect = GUILayoutUtility.GetRect(17, 17, GUILayout.Width(17), GUILayout.Height(17));
+            var old = GUI.color;
+            GUI.color = color;
+            GUI.DrawTexture(rect, Texture2D.whiteTexture);
+            GUI.color = old;
+        }
+
+        private void SetupStyles()
+        {
+            if (_windowStyle != null) return;
+            _font = Font.CreateDynamicFontFromOSFont(new[] { "Segoe UI", "Arial" }, 13);
+            _panel = Texture(new Color32(19, 25, 35, 252));
+            _card = Texture(new Color32(29, 38, 51, 255));
+            _accent = Texture(new Color32(47, 99, 146, 255));
+            _hover = Texture(new Color32(43, 56, 74, 255));
+            _windowStyle = new GUIStyle(GUI.skin.window) { normal = { background = _panel }, onNormal = { background = _panel },
+                padding = new RectOffset(14, 14, 12, 12) };
+            _header = new GUIStyle(GUI.skin.label) { font = _font, fontSize = 21, fontStyle = FontStyle.Bold };
+            _body = new GUIStyle(GUI.skin.label) { font = _font, wordWrap = true };
+            _muted = new GUIStyle(_body) { fontSize = 12, normal = { textColor = new Color32(177, 194, 214, 255) } };
+            _button = new GUIStyle(GUI.skin.button) { font = _font, fixedHeight = 27,
+                normal = { background = _card }, hover = { background = _hover }, active = { background = _accent } };
+            _selectedButton = new GUIStyle(_button) { normal = { background = _accent } };
+            _field = new GUIStyle(GUI.skin.textField) { font = _font, fixedHeight = 26 };
+            _cardStyle = new GUIStyle { normal = { background = _card }, padding = new RectOffset(10, 10, 9, 9) };
+        }
+
+        private static Texture2D Texture(Color color)
+        {
+            var tex = new Texture2D(1, 1, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            tex.SetPixel(0, 0, color);
+            tex.Apply(false, true);
+            return tex;
+        }
+
+        public void Dispose()
+        {
+            Close();
+            if (_toolObject != null) UnityEngine.Object.Destroy(_toolObject);
+            if (_font != null) UnityEngine.Object.Destroy(_font);
+            if (_panel != null) UnityEngine.Object.Destroy(_panel);
+            if (_card != null) UnityEngine.Object.Destroy(_card);
+            if (_accent != null) UnityEngine.Object.Destroy(_accent);
+            if (_hover != null) UnityEngine.Object.Destroy(_hover);
+        }
+    }
+}

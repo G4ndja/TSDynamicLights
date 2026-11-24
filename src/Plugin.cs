@@ -1,0 +1,95 @@
+using System;
+using System.IO;
+using BepInEx;
+using BepInEx.Configuration;
+using TSDynamicLights.Rendering;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
+using TMPro;
+
+namespace TSDynamicLights
+{
+    [BepInPlugin(PluginGuid, "TSDynamicLights", Version)]
+    public sealed class Plugin : BaseUnityPlugin
+    {
+        public const string PluginGuid = "com.akmen.talespire.dynamiclights";
+        public const string Version = "0.1.0";
+        private ConfigEntry<KeyCode> _menuKey;
+        private BoardLightStore _store;
+        private LightEditor _editor;
+        private LightRenderer _renderer;
+        private ShadowCache _shadows;
+        private AssetBundle _bundle;
+        private Guid _boardId;
+
+        private void Awake()
+        {
+            _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.F8, "Открыть окно источников света.");
+            var budget = Config.Bind("Тени", "CachedShadowMaps", 6, new ConfigDescription(
+                "Число одновременно видимых источников с тенями.", new AcceptableValueRange<int>(1, 12)));
+            var resolution = Config.Bind("Тени", "Resolution", 512, new ConfigDescription(
+                "Разрешение грани карты теней.", new AcceptableValueList<int>(256, 512, 1024)));
+            _store = new BoardLightStore(Path.Combine(Paths.ConfigPath, "TSDynamicLights", "boards"), Logger);
+            _editor = new LightEditor(_store, Logger);
+            _shadows = new ShadowCache(budget.Value, resolution.Value, Logger);
+            try
+            {
+                using var stream = GetType().Assembly.GetManifestResourceStream("TSDynamicLights.assets.bundles.tsdynamiclights_shaders.bundle");
+                if (stream == null) throw new InvalidDataException("Embedded lighting shaders missing.");
+                _bundle = AssetBundle.LoadFromStream(stream);
+                var shader = _bundle?.LoadAsset<Shader>("Assets/Shaders/DynamicLights.shader");
+                if (shader == null || !shader.isSupported) throw new InvalidDataException("Deferred lighting shader unavailable.");
+                _renderer = new LightRenderer(shader);
+                Logger.LogInfo($"TSDynamicLights {Version} initialized. Open with {_menuKey.Value}.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError($"Dynamic Lights initialization: {ex.Message}");
+            }
+        }
+
+        private void LateUpdate()
+        {
+            _store.Tick();
+            bool ready = BoardSessionManager.InBoard && BoardSessionManager.CurrentBoardInfo.IsValid &&
+                BoardSessionManager.BoardPresentation != null && CameraController.HasInstance;
+            Guid current = ready ? (Guid)BoardSessionManager.CurrentBoardInfo.Id.Value : Guid.Empty;
+            bool boardAvailable = true;
+            if (_boardId != current)
+            {
+                _editor.OnBoardChanged();
+                _shadows.UseBoard(null);
+                if (_store.SwitchBoard(current)) _boardId = current;
+                else boardAvailable = false;
+            }
+
+            Camera camera = ready && boardAvailable ? CameraController.GetCamera() : null;
+            if (Input.GetKeyDown(_menuKey.Value) && !IsTextInputFocused())
+                _editor.Toggle(camera != null);
+
+            _editor.SetBoardAvailable(camera != null);
+            _shadows.UseBoard(camera != null ? BoardSessionManager.BoardPresentation : null);
+            _renderer?.Render(camera, camera == null ? null : _store.Lights, _shadows);
+            _editor.RendererStatus(camera, _renderer, _shadows);
+        }
+
+        private static bool IsTextInputFocused()
+        {
+            var selected = EventSystem.current?.currentSelectedGameObject;
+            return selected != null && (selected.GetComponent<InputField>()?.isFocused == true ||
+                selected.GetComponent<TMP_InputField>()?.isFocused == true);
+        }
+
+        private void OnGUI() => _editor?.Draw();
+
+        private void OnDestroy()
+        {
+            _editor?.Dispose();
+            _store?.Flush();
+            _renderer?.Dispose();
+            _shadows?.Dispose();
+            if (_bundle != null) _bundle.Unload(true);
+        }
+    }
+}

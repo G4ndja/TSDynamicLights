@@ -1,0 +1,123 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <AssemblyName>TSDynamicLights</AssemblyName>
+    <RootNamespace>TSDynamicLights</RootNamespace>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <Optimize>true</Optimize>
+    <DebugType>portable</DebugType>
+    <TaleSpireManagedDir Condition="'$(TaleSpireManagedDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\TaleSpire\TaleSpire_Data\Managed</TaleSpireManagedDir>
+    <GaleProfileDir Condition="'$(GaleProfileDir)' == ''">$(APPDATA)\com.kesomannen.gale\talespire\profiles\ModDevMain</GaleProfileDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="unity_shader_builder\**;tests\**" />
+    <None Remove="unity_shader_builder\**;tests\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- BepInEx & Harmony -->
+    <Reference Include="BepInEx">
+      <HintPath>$(GaleProfileDir)\BepInEx\core\BepInEx.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!-- TaleSpire Managed Assemblies -->
+    <Reference Include="Bouncyrock.TaleSpire.Runtime">
+      <HintPath>$(TaleSpireManagedDir)\Bouncyrock.TaleSpire.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Bouncyrock.TaleSpire.Homeless.Runtime">
+      <HintPath>$(TaleSpireManagedDir)\Bouncyrock.TaleSpire.Homeless.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Bouncyrock.TaleSpire.DataModel.Runtime">
+      <HintPath>$(TaleSpireManagedDir)\Bouncyrock.TaleSpire.DataModel.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Bouncyrock.TaleSpire.CommonTypes">
+      <HintPath>$(TaleSpireManagedDir)\Bouncyrock.TaleSpire.CommonTypes.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Bouncyrock.TaleSpire.AssetManagement">
+      <HintPath>$(TaleSpireManagedDir)\Bouncyrock.TaleSpire.AssetManagement.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Bouncyrock.TaleSpire.BounceTools.Runtime">
+      <HintPath>$(TaleSpireManagedDir)\Bouncyrock.TaleSpire.BounceTools.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Bouncyrock.BouncePackage.Runtime">
+      <HintPath>$(TaleSpireManagedDir)\Bouncyrock.BouncePackage.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Bouncyrock.BouncePackage.TaleSpire.Runtime">
+      <HintPath>$(TaleSpireManagedDir)\Bouncyrock.BouncePackage.TaleSpire.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="BounceCore">
+      <HintPath>$(TaleSpireManagedDir)\BounceCore.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!-- Unity Engine & UI -->
+    <Reference Include="Unity.Collections">
+      <HintPath>$(TaleSpireManagedDir)\Unity.Collections.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.Mathematics">
+      <HintPath>$(TaleSpireManagedDir)\Unity.Mathematics.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(TaleSpireManagedDir)\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(TaleSpireManagedDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(TaleSpireManagedDir)/Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.AssetBundleModule">
+      <HintPath>$(TaleSpireManagedDir)\UnityEngine.AssetBundleModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(TaleSpireManagedDir)\UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(TaleSpireManagedDir)\UnityEngine.InputLegacyModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Bouncyrock.BouncePhysics.Runtime"><HintPath>$(TaleSpireManagedDir)/Bouncyrock.BouncePhysics.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Unity.InputSystem"><HintPath>$(TaleSpireManagedDir)/Unity.InputSystem.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(TaleSpireManagedDir)\UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(TaleSpireManagedDir)\UnityEngine.UI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UIModule">
+      <HintPath>$(TaleSpireManagedDir)\UnityEngine.UIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.TextMeshPro">
+      <HintPath>$(TaleSpireManagedDir)\Unity.TextMeshPro.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="assets\bundles\tsdynamiclights_shaders.bundle" />
+  </ItemGroup>
+
+</Project>

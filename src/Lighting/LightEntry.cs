@@ -1,0 +1,124 @@
+using System;
+using Newtonsoft.Json;
+using UnityEngine;
+
+namespace TSDynamicLights
+{
+    internal enum LightKind { Point, Spot }
+    internal enum ShadowMode { Off, Hard, Pcss }
+
+    [Serializable]
+    internal sealed class LightEntry
+    {
+        public string Id;
+        public string Name;
+        public LightKind Kind;
+        public ShadowMode Shadows = ShadowMode.Pcss;
+        public bool Enabled = true;
+        public Vector3 Anchor;
+        public Vector3 Direction = Vector3.down;
+        public float Height = 1.25f;
+        public float Range = 10f;
+        public float Intensity = 5f;
+        public float Angle = 55f;
+        public float EmitterRadius = 0.2f;
+        public Color Color = new Color(1f, 0.79f, 0.55f);
+
+        [JsonIgnore]
+        public Vector3 Position => Anchor + Vector3.up * Height;
+
+        public void Normalize()
+        {
+            if (string.IsNullOrEmpty(Id)) Id = Guid.NewGuid().ToString("N");
+            if (string.IsNullOrWhiteSpace(Name)) Name = Kind == LightKind.Spot ? "Прожектор" : "Точечный свет";
+            if (Name.Length > 48) Name = Name.Substring(0, 48);
+            if (!Finite(Anchor)) Anchor = Vector3.zero;
+            Direction = Finite(Direction) && Direction.sqrMagnitude > 0.0001f ? Direction.normalized : Vector3.down;
+            Height = Clamp(Height, -3f, 16f, 1.25f);
+            Range = Clamp(Range, 0.75f, 48f, 10f);
+            Intensity = Clamp(Intensity, 0f, 32f, 5f);
+            Angle = Clamp(Angle, 12f, 120f, 55f);
+            EmitterRadius = Clamp(EmitterRadius, 0.03f, 0.9f, 0.2f);
+            Color = new Color(Clamp(Color.r, 0f, 1f, 1f), Clamp(Color.g, 0f, 1f, 1f), Clamp(Color.b, 0f, 1f, 1f));
+            if (Kind != LightKind.Spot) Kind = LightKind.Point;
+            if (Shadows < ShadowMode.Off || Shadows > ShadowMode.Pcss) Shadows = ShadowMode.Hard;
+        }
+
+        private static float Clamp(float value, float min, float max, float initial) =>
+            float.IsNaN(value) || float.IsInfinity(value) ? initial : Mathf.Clamp(value, min, max);
+
+        private static bool Finite(Vector3 v) =>
+            Mathf.Abs(v.x) <= 16384f && Mathf.Abs(v.y) <= 16384f && Mathf.Abs(v.z) <= 16384f;
+    }
+
+    internal static class LightVolume
+    {
+        private static readonly Vector3[] FaceAxes =
+        {
+            Vector3.right, Vector3.left, Vector3.up, Vector3.down, Vector3.forward, Vector3.back
+        };
+
+        public static Bounds Bounds(LightEntry light)
+        {
+            Vector3 position = light.Position;
+            float range = light.Range;
+            if (light.Kind == LightKind.Point)
+                return new Bounds(position, Vector3.one * (2f * range));
+
+            Vector3 axis = light.Direction;
+            float angle = light.Angle * 0.5f * Mathf.Deg2Rad;
+            float cos = Mathf.Cos(angle);
+            float sin = Mathf.Sin(angle);
+            var extents = new Vector3(Extent(axis.x), Extent(axis.y), Extent(axis.z));
+            var negatives = new Vector3(Extent(-axis.x), Extent(-axis.y), Extent(-axis.z));
+            var bounds = new Bounds();
+            bounds.SetMinMax(position - negatives, position + extents);
+            return bounds;
+
+            float Extent(float dot)
+            {
+                if (dot >= cos) return range;
+                return range * Mathf.Max(0f, dot * cos + Mathf.Sqrt(Mathf.Max(0f, 1f - dot * dot)) * sin);
+            }
+        }
+
+        public static int ShadowFaces(LightEntry light)
+        {
+            if (light.Kind == LightKind.Point) return 63;
+
+            // A cubemap face extends 54.74 degrees from its centre to its corners.
+            // Keep adjacent faces available for the widest PCSS footprint at 256 px.
+            float limit = Mathf.Cos((light.Angle * 0.5f + 59f) * Mathf.Deg2Rad);
+            int mask = 0;
+            for (int face = 0; face < FaceAxes.Length; ++face)
+                if (Vector3.Dot(light.Direction, FaceAxes[face]) >= limit)
+                    mask |= 1 << face;
+            return mask;
+        }
+
+        public static bool TryViewportBounds(Camera camera, Bounds bounds, out Vector4 rect)
+        {
+            Vector2 min = Vector2.one;
+            Vector2 max = Vector2.zero;
+            for (int corner = 0; corner < 8; ++corner)
+            {
+                Vector3 e = bounds.extents;
+                Vector3 p = bounds.center + new Vector3((corner & 1) == 0 ? -e.x : e.x,
+                    (corner & 2) == 0 ? -e.y : e.y, (corner & 4) == 0 ? -e.z : e.z);
+                Vector3 screen = camera.WorldToViewportPoint(p);
+                if (screen.z <= camera.nearClipPlane)
+                {
+                    // Frustum/AABB was tested first. Clipping a near-plane crossing
+                    // conservatively to the viewport keeps lights around the camera.
+                    rect = new Vector4(0, 0, 1, 1);
+                    return true;
+                }
+                min = Vector2.Min(min, screen);
+                max = Vector2.Max(max, screen);
+            }
+
+            rect = new Vector4(Mathf.Clamp01(min.x), Mathf.Clamp01(min.y), Mathf.Clamp01(max.x), Mathf.Clamp01(max.y));
+            return rect.z > rect.x && rect.w > rect.y;
+        }
+    }
+}

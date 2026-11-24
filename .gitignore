@@ -1,0 +1,11 @@
+bin/
+obj/
+dist/
+assets/bundles/bundles
+assets/bundles/*.manifest
+unity_shader_builder/Library/
+unity_shader_builder/Temp/
+unity_shader_builder/Logs/
+unity_shader_builder/UserSettings/
+*.csproj.user
+unity_shader_builder/lights-bundle.log
