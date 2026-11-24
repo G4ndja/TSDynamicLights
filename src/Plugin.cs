@@ -15,7 +15,7 @@ namespace TSDynamicLights
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
-        public const string Version = "0.1.6";
+        public const string Version = "0.1.7";
         private ConfigEntry<KeyCode> _menuKey;
         private BoardLightStore _store;
         private LightEditor _editor;
