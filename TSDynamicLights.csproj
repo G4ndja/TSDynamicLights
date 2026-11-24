@@ -24,6 +24,10 @@
       <HintPath>$(GaleProfileDir)\BepInEx\core\BepInEx.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GaleProfileDir)\BepInEx\core\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
 
     <!-- TaleSpire Managed Assemblies -->
     <Reference Include="Bouncyrock.TaleSpire.Runtime">

@@ -16,7 +16,7 @@ namespace TSDynamicLights
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
         public const string PluginName = "TSDynamicLights";
-        public const string Version = "0.1.10";
+        public const string Version = "0.1.11";
         private ConfigEntry<KeyCode> _menuKey;
         private ConfigEntry<int> _shadowRefreshRate;
         private BoardLightStore _store;
@@ -26,12 +26,14 @@ namespace TSDynamicLights
         private LightSyncSession _lightSession;
         private LightPhotonSync _lightSync;
         private LoginModBadge _loginBadge;
+        private MenuDeleteBinding _deleteBinding;
         private AssetBundle _bundle;
         private Guid _boardId;
 
         private void Awake()
         {
-            _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.F8, "Открыть окно источников света.");
+            _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.Delete, "Открыть окно источников света.");
+            _deleteBinding = new MenuDeleteBinding(_menuKey, Logger);
             var resolution = Config.Bind("Тени", "Resolution", 512, new ConfigDescription(
                 "Разрешение грани карты теней.", new AcceptableValueList<int>(256, 512, 1024)));
             _shadowRefreshRate = Config.Bind("Тени", "ShadowRefreshRate", 30, new ConfigDescription(
@@ -83,7 +85,9 @@ namespace TSDynamicLights
             _lightSync.Tick(camera != null ? current : Guid.Empty, Time.unscaledTime, _editor.DraggingGizmo);
             bool canEdit = camera != null && LocalClient.HasInstance && LocalClient.IsInGmMode && !_lightSession.Following;
             _editor.SetEditingAccess(canEdit, _lightSession.Remote?.Count);
-            if (Input.GetKeyDown(_menuKey.Value) && !IsTextInputFocused())
+            KeyCode menuKey = _menuKey.Value;
+            if (Input.GetKeyDown(menuKey) && !IsTextInputFocused() &&
+                (menuKey != KeyCode.Delete || (_deleteBinding.Ready && !_editor.EditingText)))
                 _editor.Toggle(camera != null);
 
             _editor.SetBoardAvailable(camera != null);
@@ -110,6 +114,7 @@ namespace TSDynamicLights
         private void OnDestroy()
         {
             _editor?.Dispose();
+            _deleteBinding?.Dispose();
             _loginBadge?.Dispose();
             _lightSync?.Dispose();
             _store?.Flush();

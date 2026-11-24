@@ -10,6 +10,8 @@ namespace TSDynamicLights
     internal sealed class LightEditor : IDisposable
     {
         private enum ActionMode { None, Point, Spot, Move, Aim }
+        private const string NameField = "TSDynamicLights.Name";
+        private const string ColorField = "TSDynamicLights.Hex";
 
         private static readonly MethodInfo SwitchTool = typeof(BoardToolManager).GetMethod("SwitchToTool",
             BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(BoardTool), typeof(BoardToolManager.Type) }, null);
@@ -22,6 +24,7 @@ namespace TSDynamicLights
         private Vector2 _listScroll, _editorScroll;
         private bool _open, _ready, _confirmRemove, _gizmoConsumedClick;
         private bool _canEdit;
+        private bool _editingText;
         private int? _receivedLights;
         private ActionMode _mode;
         private LightEntry _selected;
@@ -55,6 +58,7 @@ namespace TSDynamicLights
         }
 
         public bool DraggingGizmo => _gizmo.Dragging;
+        public bool EditingText => _open && _canEdit && _selected != null && _editingText;
 
         public void SetEditingAccess(bool canEdit, int? receivedLights)
         {
@@ -396,6 +400,7 @@ namespace TSDynamicLights
             GUILayout.BeginVertical(_cardStyle);
             GUI.changed = false;
             GUILayout.BeginHorizontal();
+            GUI.SetNextControlName(NameField);
             light.Name = GUILayout.TextField(light.Name, 48, _field);
             light.Enabled = GUILayout.Toggle(light.Enabled, "Вкл.", GUILayout.Width(58));
             GUILayout.EndHorizontal();
@@ -439,6 +444,7 @@ namespace TSDynamicLights
             if (light.Color != color) _hex = ColorUtility.ToHtmlStringRGB(light.Color);
             GUILayout.BeginHorizontal();
             DrawSwatch(light.Color);
+            GUI.SetNextControlName(ColorField);
             _hex = GUILayout.TextField(_hex, 7, _field);
             if (GUILayout.Button("Задать HEX", _button, GUILayout.Width(106)))
             {
@@ -484,6 +490,8 @@ namespace TSDynamicLights
 
             if (GUI.changed && _selected == light)
                 _store.Changed();
+            string focused = GUI.GetNameOfFocusedControl();
+            _editingText = focused == NameField || focused == ColorField;
             GUILayout.EndVertical();
         }
 
