@@ -7,22 +7,19 @@ namespace TSDynamicLights.Rendering
 {
     internal sealed class LightRenderer : IDisposable
     {
-        private readonly struct Candidate
+        private readonly struct VisibleLight
         {
             public readonly LightEntry Light;
             public readonly Vector4 Rect;
-            public readonly float Priority;
             public readonly float LightWeight;
             public readonly float ShadowWeight;
 
-            public Candidate(LightEntry light, Vector4 rect, float lightWeight, float shadowWeight, bool cached)
+            public VisibleLight(LightEntry light, Vector4 rect, float lightWeight, float shadowWeight)
             {
                 Light = light;
                 Rect = rect;
                 LightWeight = lightWeight;
                 ShadowWeight = shadowWeight;
-                Priority = (rect.z - rect.x) * (rect.w - rect.y) * Mathf.Sqrt(light.Intensity) *
-                    shadowWeight * (cached ? 1.15f : 1f);
             }
         }
 
@@ -35,8 +32,7 @@ namespace TSDynamicLights.Rendering
         private static readonly int InvProjId = Shader.PropertyToID("_DLInvProj");
         private static readonly int CameraToWorldId = Shader.PropertyToID("_DLCameraToWorld");
         private readonly Plane[] _planes = new Plane[6];
-        private readonly List<Candidate> _visible = new List<Candidate>();
-        private readonly List<Candidate> _shadowCandidates = new List<Candidate>();
+        private readonly List<VisibleLight> _visible = new List<VisibleLight>();
         private readonly List<LightEntry> _selectedShadows = new List<LightEntry>();
         private readonly MaterialPropertyBlock _properties = new MaterialPropertyBlock();
         private readonly CommandBuffer _commands = new CommandBuffer { name = "TSDynamicLights deferred lighting" };
@@ -67,6 +63,7 @@ namespace TSDynamicLights.Rendering
                 _visible.Clear();
                 _selectedShadows.Clear();
                 Shadowed = 0;
+                shadows.Update(_selectedShadows);
                 Attach(null);
                 return;
             }
@@ -90,7 +87,6 @@ namespace TSDynamicLights.Rendering
             if (camera != _attached) return;
             _commands.Clear();
             _visible.Clear();
-            _shadowCandidates.Clear();
             _selectedShadows.Clear();
             Shadowed = 0;
 
@@ -112,19 +108,11 @@ namespace TSDynamicLights.Rendering
                 float lightWeight = Mathf.Clamp01((_lightDistance - distance) / Mathf.Min(12f, _lightDistance * 0.15f));
                 float shadowWeight = light.Shadows == ShadowMode.Off ? 0f
                     : Mathf.Clamp01((_shadowDistance - distance) / Mathf.Min(8f, _shadowDistance * 0.15f));
-                var candidate = new Candidate(light, rect, lightWeight, shadowWeight,
-                    shadowWeight > 0f && _shadows.HasMap(light));
-                _visible.Add(candidate);
-                if (shadowWeight > 0f) _shadowCandidates.Add(candidate);
+                _visible.Add(new VisibleLight(light, rect, lightWeight, shadowWeight));
+                if (shadowWeight > 0f) _selectedShadows.Add(light);
             }
 
             if (_visible.Count == 0) return;
-
-            if (_shadowCandidates.Count > _shadows.Capacity)
-                _shadowCandidates.Sort(ComparePriority);
-
-            for (int i = 0; i < Math.Min(_shadows.Capacity, _shadowCandidates.Count); ++i)
-                _selectedShadows.Add(_shadowCandidates[i].Light);
 
             _commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             // Keep the projection in GPU depth space, including reversed Z.
@@ -151,12 +139,6 @@ namespace TSDynamicLights.Rendering
                 if (map != null) _properties.SetTexture(ShadowMapId, map);
                 _commands.DrawProcedural(Matrix4x4.identity, _material, 0, MeshTopology.Triangles, 6, 1, _properties);
             }
-        }
-
-        private static int ComparePriority(Candidate left, Candidate right)
-        {
-            int priority = right.Priority.CompareTo(left.Priority);
-            return priority != 0 ? priority : string.CompareOrdinal(left.Light.Id, right.Light.Id);
         }
 
         private void Attach(Camera camera)

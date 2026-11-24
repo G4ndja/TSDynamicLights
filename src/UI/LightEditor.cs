@@ -23,12 +23,13 @@ namespace TSDynamicLights
         private LightEntry _selected;
         private string _hex = string.Empty;
         private string _notice;
-        private string _renderStatus;
         private Camera _camera;
+        private LightRenderer _renderer;
+        private ShadowCache _shadows;
         private GameObject _toolObject;
         private LightPlacementTool _tool;
         private BoardTool _previousTool;
-        private GUIStyle _header, _body, _muted, _button, _selectedButton, _field, _gizmoLabel;
+        private GUIStyle _header, _body, _muted, _button, _selectedButton, _field, _gizmoLabel, _shadowCount;
         private Font _font;
         private Texture2D _panel, _card, _accent, _hover;
         private GUIStyle _windowStyle, _cardStyle;
@@ -230,17 +231,29 @@ namespace TSDynamicLights
         public void RendererStatus(Camera camera, LightRenderer renderer, ShadowCache shadows)
         {
             _camera = camera;
-            if (!_open) return;
-            if (camera == null) { _renderStatus = "Открой доску, чтобы настроить свет."; return; }
-            if (camera.actualRenderingPath != RenderingPath.DeferredShading)
+            _renderer = renderer;
+            _shadows = shadows;
+        }
+
+        private void DrawRendererStatus()
+        {
+            if (_camera == null)
+                GUILayout.Label("Открой доску, чтобы настроить свет.", _muted);
+            else if (_camera.actualRenderingPath != RenderingPath.DeferredShading)
+                GUILayout.Label("Свету нужен отложенный рендер доски (Deferred).", _muted);
+            else if (_renderer == null)
+                GUILayout.Label("Шейдер освещения недоступен.", _muted);
+            else
             {
-                _renderStatus = "Свету нужен отложенный рендер доски (Deferred).";
-                return;
+                GUILayout.BeginHorizontal(_cardStyle);
+                GUILayout.Label(_renderer.Shadowed.ToString(), _shadowCount);
+                GUILayout.BeginVertical();
+                GUILayout.Label("Источников с тенями в кадре", _body);
+                GUILayout.Label(_shadows.Available ? $"Всего источников в кадре — {_renderer.Visible}"
+                    : "Карты теней недоступны", _muted);
+                GUILayout.EndVertical();
+                GUILayout.EndHorizontal();
             }
-            if (renderer == null) { _renderStatus = "Шейдер освещения недоступен."; return; }
-            _renderStatus = shadows.Available
-                ? $"В кадре: {renderer.Visible}     С тенями: {renderer.Shadowed} / {shadows.Capacity}"
-                : $"В кадре: {renderer.Visible}     Карты теней недоступны";
         }
 
         public void Draw()
@@ -272,7 +285,7 @@ namespace TSDynamicLights
             if (GUILayout.Button("×", _button, GUILayout.Width(29))) Close();
             GUILayout.EndHorizontal();
             GUILayout.Space(3);
-            GUILayout.Label(_renderStatus ?? string.Empty, _muted);
+            DrawRendererStatus();
             GUILayout.Space(11);
             if (!_ready)
             {
@@ -352,7 +365,7 @@ namespace TSDynamicLights
 
             light.Height = Slider("Высота", light.Height, -3f, 16f, "0.00");
             light.Range = Slider("Радиус", light.Range, 0.75f, 48f, "0.0");
-            light.Intensity = Slider("Интенсивность", light.Intensity, 0f, 32f, "0.0");
+            light.Intensity = Slider("Интенсивность", light.Intensity, 0f, light.MaxIntensity, "0.0");
             if (light.Kind == LightKind.Spot)
             {
                 light.Angle = Slider("Угол луча", light.Angle, 12f, 120f, "0°");
@@ -482,6 +495,8 @@ namespace TSDynamicLights
             _windowStyle = new GUIStyle(GUI.skin.window) { normal = { background = _panel }, onNormal = { background = _panel },
                 padding = new RectOffset(14, 14, 12, 12) };
             _header = new GUIStyle(GUI.skin.label) { font = _font, fontSize = 21, fontStyle = FontStyle.Bold };
+            _shadowCount = new GUIStyle(_header) { fontSize = 27, alignment = TextAnchor.MiddleCenter,
+                normal = { textColor = new Color32(111, 221, 209, 255) }, stretchWidth = false };
             _body = new GUIStyle(GUI.skin.label) { font = _font, wordWrap = true };
             _gizmoLabel = new GUIStyle(_body) { alignment = TextAnchor.MiddleCenter, fontStyle = FontStyle.Bold };
             _muted = new GUIStyle(_body) { fontSize = 12, normal = { textColor = new Color32(177, 194, 214, 255) } };

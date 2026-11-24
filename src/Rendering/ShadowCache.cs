@@ -10,6 +10,9 @@ namespace TSDynamicLights.Rendering
 {
     internal sealed class ShadowCache : IDisposable
     {
+        private const float IdleSeconds = 5f;
+        private const float AllocationRetrySeconds = 5f;
+
         private sealed class Slot
         {
             public LightEntry Owner;
@@ -19,12 +22,14 @@ namespace TSDynamicLights.Rendering
             public float Range;
             public float Angle;
             public LightKind Kind;
+            public Bounds Influence;
             public bool Dirty;
             public bool MiniatureDirty;
             public bool Ready;
-            public int LastUsedFrame;
-            public int LastCaptureFrame;
+            public float LastUsed;
+            public int LastCaptureFrame = -1;
             public float NextMiniatureCapture;
+            public float RetryAfter;
 
             public bool Matches(LightEntry light) => Position == light.Position && Range == light.Range &&
                 Kind == light.Kind && (Kind == LightKind.Point || (Direction == light.Direction && Angle == light.Angle));
@@ -36,6 +41,7 @@ namespace TSDynamicLights.Rendering
                 Direction = light.Direction;
                 Angle = light.Angle;
                 Kind = light.Kind;
+                Influence = LightVolume.Bounds(light);
                 Dirty = false;
                 MiniatureDirty = false;
                 LastCaptureFrame = Time.frameCount;
@@ -44,7 +50,8 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        private readonly Slot[] _slots;
+        private readonly Dictionary<LightEntry, Slot> _slots = new Dictionary<LightEntry, Slot>();
+        private readonly List<LightEntry> _expired = new List<LightEntry>();
         private readonly int _resolution;
         private readonly ManualLogSource _log;
         private BoardPresentation _board;
@@ -54,20 +61,18 @@ namespace TSDynamicLights.Rendering
         private Material _occluder, _floorMaterial;
         private Mesh _floor;
         private bool _failed;
+        private float _nextAllocationWarning;
         private readonly MiniatureCasters _minis = new MiniatureCasters();
         private readonly Action<Bounds> _miniatureChanged;
 
-        public int Capacity => _slots.Length;
         public int Resolution => _resolution;
         public bool Available => !_failed;
 
-        public ShadowCache(int capacity, int resolution, ManualLogSource log)
+        public ShadowCache(int resolution, ManualLogSource log)
         {
             _resolution = resolution;
             _log = log;
             _miniatureChanged = MiniatureChanged;
-            _slots = new Slot[capacity];
-            for (int i = 0; i < _slots.Length; ++i) _slots[i] = new Slot();
         }
 
         public void UseBoard(BoardPresentation board)
@@ -79,40 +84,28 @@ namespace TSDynamicLights.Rendering
             _minis.Dispose();
             _board = board;
             _failed = false;
-            foreach (var slot in _slots)
-            {
-                slot.Owner = null;
-                slot.Ready = false;
-            }
+            _nextAllocationWarning = 0f;
+            ClearSlots();
             if (_board != null) _board.OnZoneHasPresented += ZoneChanged;
         }
 
         public void Update(IReadOnlyList<LightEntry> selected)
         {
-            if (_board == null || _failed || selected.Count == 0 ||
-                !CameraController.HasInstance || !ViewPointManager.HasInstance) return;
+            if (_board == null) return;
 
             float now = Time.unscaledTime;
-            _minis.Update(_miniatureChanged, now);
             Slot next = null;
-            foreach (var light in selected)
+            if (!_failed && selected.Count != 0 && CameraController.HasInstance && ViewPointManager.HasInstance)
             {
-                if (!light.Enabled || light.Shadows == ShadowMode.Off) continue;
-                Slot slot = Find(light) ?? Assign(light, selected);
-                if (slot == null) continue;
-                slot.LastUsedFrame = Time.frameCount;
-                bool invalid = !slot.Ready || !slot.Matches(light);
-                if (!invalid && !slot.Dirty && !(slot.MiniatureDirty && now >= slot.NextMiniatureCapture))
-                    continue;
-                if (next == null || slot.LastCaptureFrame < next.LastCaptureFrame)
-                    next = slot;
+                _minis.Update(_miniatureChanged, now);
+                next = SelectNext(selected, now);
             }
-            if (next == null) return;
+            ReleaseIdle(now);
+            if (next == null || !TryEnsureCube(next, now)) return;
 
             try
             {
                 EnsureResources();
-                next.Cube ??= CreateCube();
                 var light = next.Owner;
                 _camera.farClipPlane = light.Range;
                 _camera.backgroundColor = new Color(3f * light.Range * light.Range + 1f, 0f, 0f, 0f);
@@ -144,57 +137,99 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        public bool HasMap(LightEntry light) => Find(light)?.Ready == true;
         public RenderTexture Map(LightEntry light)
         {
-            if (_failed) return null;
-            var slot = Find(light);
-            return slot != null && slot.Ready && slot.Matches(light) ? slot.Cube : null;
+            return !_failed && _slots.TryGetValue(light, out Slot slot) && MapReady(slot, light) ? slot.Cube : null;
         }
 
-        private Slot Assign(LightEntry light, IReadOnlyList<LightEntry> selected)
+        private Slot SelectNext(IReadOnlyList<LightEntry> selected, float now)
         {
-            Slot candidate = null;
-            foreach (var slot in _slots)
+            Slot next = null;
+            foreach (var light in selected)
             {
-                if (slot.Owner == null) { candidate = slot; break; }
-                if (Contains(selected, slot.Owner)) continue;
-                if (candidate == null || slot.LastUsedFrame < candidate.LastUsedFrame)
-                    candidate = slot;
+                if (!light.Enabled || light.Shadows == ShadowMode.Off) continue;
+                if (!_slots.TryGetValue(light, out Slot slot))
+                {
+                    slot = new Slot { Owner = light };
+                    _slots.Add(light, slot);
+                }
+                slot.LastUsed = now;
+                if (now < slot.RetryAfter) continue;
+                if (MapReady(slot, light) && !slot.Dirty && !(slot.MiniatureDirty && now >= slot.NextMiniatureCapture))
+                    continue;
+                if (next == null || slot.LastCaptureFrame < next.LastCaptureFrame)
+                    next = slot;
             }
-            if (candidate == null) return null;
-            candidate.Owner = light;
-            candidate.Ready = false;
-            candidate.LastCaptureFrame = -1;
-            return candidate;
+            return next;
         }
 
-        private Slot Find(LightEntry light)
+        private static bool MapReady(Slot slot, LightEntry light) =>
+            slot.Ready && slot.Cube != null && slot.Cube.IsCreated() && slot.Matches(light);
+
+        private void ReleaseIdle(float now)
         {
-            foreach (var slot in _slots)
-                if (ReferenceEquals(light, slot.Owner)) return slot;
-            return null;
+            _expired.Clear();
+            foreach (var pair in _slots)
+            {
+                LightEntry light = pair.Key;
+                Slot slot = pair.Value;
+                if (light.Enabled && light.Shadows != ShadowMode.Off && now - slot.LastUsed < IdleSeconds) continue;
+                ReleaseCube(slot);
+                _expired.Add(light);
+            }
+            foreach (var light in _expired) _slots.Remove(light);
         }
 
-        private static bool Contains(IReadOnlyList<LightEntry> lights, LightEntry light)
+        private void ClearSlots()
         {
-            foreach (var item in lights)
-                if (ReferenceEquals(item, light)) return true;
-            return false;
+            foreach (var slot in _slots.Values) ReleaseCube(slot);
+            _slots.Clear();
+            _expired.Clear();
+        }
+
+        private static void ReleaseCube(Slot slot)
+        {
+            slot.Ready = false;
+            if (slot.Cube == null) return;
+            slot.Cube.Release();
+            Object.Destroy(slot.Cube);
+            slot.Cube = null;
+        }
+
+        private bool TryEnsureCube(Slot slot, float now)
+        {
+            if (slot.Cube != null && slot.Cube.IsCreated()) return true;
+            ReleaseCube(slot);
+            try
+            {
+                slot.Cube = CreateCube();
+                slot.RetryAfter = 0f;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                slot.RetryAfter = now + AllocationRetrySeconds;
+                if (now >= _nextAllocationWarning)
+                {
+                    _log.LogWarning($"Dynamic Lights could not allocate a shadow map: {ex.Message}");
+                    _nextAllocationWarning = slot.RetryAfter;
+                }
+                return false;
+            }
         }
 
         private void MiniatureChanged(Bounds bounds)
         {
-            foreach (var slot in _slots)
-                if (slot.Owner != null && bounds.Intersects(LightVolume.Bounds(slot.Owner)))
+            foreach (var slot in _slots.Values)
+                if (slot.Ready && bounds.Intersects(slot.Influence))
                     slot.MiniatureDirty = true;
         }
 
         private void ZoneChanged(ZonePresentation zone)
         {
             Bounds bounds = zone.ZoneBoundsWithOverlap;
-            foreach (var slot in _slots)
-                if (slot.Owner != null && bounds.Intersects(LightVolume.Bounds(slot.Owner)))
+            foreach (var slot in _slots.Values)
+                if (slot.Ready && bounds.Intersects(slot.Influence))
                     slot.Dirty = true;
         }
 
@@ -241,16 +276,22 @@ namespace TSDynamicLights.Rendering
                 useMipMap = false,
                 autoGenerateMips = false
             };
-            if (cube.Create()) return cube;
-            Object.Destroy(cube);
-            throw new InvalidOperationException("Could not allocate a shadow cubemap.");
+            try
+            {
+                if (cube.Create()) return cube;
+                throw new InvalidOperationException("Could not allocate a shadow cubemap.");
+            }
+            catch
+            {
+                Object.Destroy(cube);
+                throw;
+            }
         }
 
         public void Dispose()
         {
-            UseBoard(null);
-            foreach (var slot in _slots)
-                if (slot.Cube != null) { slot.Cube.Release(); Object.Destroy(slot.Cube); }
+            if (_board != null) UseBoard(null);
+            else ClearSlots();
             if (_cameraObject != null) Object.Destroy(_cameraObject);
             if (_occluder != null) Object.Destroy(_occluder);
             if (_floorMaterial != null) Object.Destroy(_floorMaterial);

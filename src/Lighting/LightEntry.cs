@@ -10,6 +10,8 @@ namespace TSDynamicLights
     [Serializable]
     internal sealed class LightEntry
     {
+        private const float DefaultEmitterRadius = 0.05f;
+
         public string Id;
         public string Name;
         public LightKind Kind;
@@ -23,11 +25,14 @@ namespace TSDynamicLights
         public float Range = 10f;
         public float Intensity = 5f;
         public float Angle = 55f;
-        public float EmitterRadius = 0.2f;
+        public float EmitterRadius = DefaultEmitterRadius;
         public Color Color = new Color(1f, 0.79f, 0.55f);
 
         [JsonIgnore]
         public Vector3 Position => Anchor + Vector3.up * Height;
+
+        [JsonIgnore]
+        public float MaxIntensity => Kind == LightKind.Spot ? 128f : 32f;
 
         [JsonIgnore]
         public Quaternion Rotation
@@ -78,9 +83,9 @@ namespace TSDynamicLights
             Up = Finite(Up) ? Vector3.ProjectOnPlane(Up, Direction).normalized : Vector3.zero;
             Height = Clamp(Height, -3f, 16f, 1.25f);
             Range = Clamp(Range, 0.75f, 48f, 10f);
-            Intensity = Clamp(Intensity, 0f, 32f, 5f);
+            Intensity = Clamp(Intensity, 0f, MaxIntensity, 5f);
             Angle = Clamp(Angle, 12f, 120f, 55f);
-            EmitterRadius = Clamp(EmitterRadius, 0.03f, 0.9f, 0.2f);
+            EmitterRadius = Clamp(EmitterRadius, 0.03f, 0.9f, DefaultEmitterRadius);
             Color = new Color(Clamp(Color.r, 0f, 1f, 1f), Clamp(Color.g, 0f, 1f, 1f), Clamp(Color.b, 0f, 1f, 1f));
             if (Kind != LightKind.Spot) Kind = LightKind.Point;
             if (Shadows < ShadowMode.Off || Shadows > ShadowMode.Pcss) Shadows = ShadowMode.Hard;

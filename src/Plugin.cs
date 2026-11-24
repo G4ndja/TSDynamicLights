@@ -14,7 +14,7 @@ namespace TSDynamicLights
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
-        public const string Version = "0.1.3";
+        public const string Version = "0.1.4";
         private ConfigEntry<KeyCode> _menuKey;
         private BoardLightStore _store;
         private LightEditor _editor;
@@ -26,8 +26,6 @@ namespace TSDynamicLights
         private void Awake()
         {
             _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.F8, "Открыть окно источников света.");
-            var budget = Config.Bind("Тени", "CachedShadowMaps", 6, new ConfigDescription(
-                "Число одновременно видимых источников с тенями.", new AcceptableValueRange<int>(1, 12)));
             var resolution = Config.Bind("Тени", "Resolution", 512, new ConfigDescription(
                 "Разрешение грани карты теней.", new AcceptableValueList<int>(256, 512, 1024)));
             var shadowDistance = Config.Bind("DistanceLOD", "ShadowDistance", 64f, new ConfigDescription(
@@ -38,7 +36,7 @@ namespace TSDynamicLights
                 new AcceptableValueRange<float>(8f, 512f)));
             _store = new BoardLightStore(Path.Combine(Paths.ConfigPath, "TSDynamicLights", "boards"), Logger);
             _editor = new LightEditor(_store, Logger);
-            _shadows = new ShadowCache(budget.Value, resolution.Value, Logger);
+            _shadows = new ShadowCache(resolution.Value, Logger);
             try
             {
                 using var stream = GetType().Assembly.GetManifestResourceStream("TSDynamicLights.assets.bundles.tsdynamiclights_shaders.bundle");
