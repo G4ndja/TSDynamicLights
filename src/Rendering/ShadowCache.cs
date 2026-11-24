@@ -12,8 +12,7 @@ namespace TSDynamicLights.Rendering
     {
         private const float IdleSeconds = 5f;
         private const float AllocationRetrySeconds = 5f;
-        private const float TorchCaptureInterval = 1f / 12f;
-        private const float TorchCaptureStep = 0.006f;
+        private const double DefaultRefreshInterval = 1.0 / 30;
 
         private sealed class Slot
         {
@@ -30,17 +29,18 @@ namespace TSDynamicLights.Rendering
             public bool MiniatureDirty;
             public bool Ready;
             public bool Torch;
-            public float LastUsed;
+            public double LastUsed;
             public int LastCaptureFrame = -1;
-            public float NextMiniatureCapture;
-            public float NextTorchCapture;
-            public float RetryAfter;
+            public double NextMiniatureCapture;
+            public double NextTorchCapture;
+            public double RetryAfter;
 
             public bool Matches(LightEntry light) => Position == light.Position && Range == light.Range &&
                 Torch == light.IsTorch && Kind == light.Kind &&
                 (Kind == LightKind.Point || (Direction == light.Direction && Angle == light.Angle));
 
-            public void CaptureState(LightEntry light, float now, Vector3 origin, bool boardRefreshed)
+            public void CaptureState(LightEntry light, double now, Vector3 origin, bool boardRefreshed,
+                double refreshInterval)
             {
                 Position = light.Position;
                 CaptureOrigin = origin;
@@ -53,8 +53,8 @@ namespace TSDynamicLights.Rendering
                 Dirty = false;
                 MiniatureDirty = false;
                 LastCaptureFrame = Time.frameCount;
-                NextMiniatureCapture = now + 1f / 30f;
-                if (boardRefreshed) NextTorchCapture = now + TorchCaptureInterval;
+                NextMiniatureCapture = AdvanceDeadline(NextMiniatureCapture, now, refreshInterval);
+                if (boardRefreshed) NextTorchCapture = AdvanceDeadline(NextTorchCapture, now, refreshInterval);
                 Ready = true;
             }
         }
@@ -70,7 +70,8 @@ namespace TSDynamicLights.Rendering
         private Material _occluder, _floorMaterial;
         private Mesh _floor;
         private bool _failed;
-        private float _nextAllocationWarning;
+        private double _nextAllocationWarning;
+        private double _refreshInterval = DefaultRefreshInterval;
         private readonly MiniatureCasters _minis = new MiniatureCasters();
         private readonly Action<Bounds> _miniatureChanged;
 
@@ -83,6 +84,20 @@ namespace TSDynamicLights.Rendering
             _resolution = resolution;
             _log = log;
             _miniatureChanged = MiniatureChanged;
+        }
+
+        public void SetRefreshRate(int framesPerSecond)
+        {
+            double interval = framesPerSecond == 60 ? 1.0 / 60 : DefaultRefreshInterval;
+            if (interval == _refreshInterval) return;
+            double shift = interval - _refreshInterval;
+            _refreshInterval = interval;
+            foreach (var slot in _slots.Values)
+            {
+                if (!slot.Ready) continue;
+                slot.NextMiniatureCapture += shift;
+                slot.NextTorchCapture += shift;
+            }
         }
 
         public void UseBoard(BoardPresentation board)
@@ -103,11 +118,11 @@ namespace TSDynamicLights.Rendering
         {
             if (_board == null) return;
 
-            float now = Time.unscaledTime;
+            double now = Time.unscaledTimeAsDouble;
             Slot next = null;
             if (!_failed && selected.Count != 0 && CameraController.HasInstance && ViewPointManager.HasInstance)
             {
-                _minis.Update(_miniatureChanged, now);
+                _minis.Update(_miniatureChanged, (float)now);
                 next = SelectNext(selected, now);
             }
             ReleaseIdle(now);
@@ -141,7 +156,7 @@ namespace TSDynamicLights.Rendering
                 else
                     Render();
 
-                next.CaptureState(light, now, origin, refreshBoard);
+                next.CaptureState(light, now, origin, refreshBoard, _refreshInterval);
                 void Render() => _capture.Capture(_board, _camera, light, origin, next.Cube, _occluder, _floor,
                     _floorMaterial, _minis, miniatureMaterial);
             }
@@ -163,10 +178,10 @@ namespace TSDynamicLights.Rendering
             return null;
         }
 
-        private Slot SelectNext(IReadOnlyList<LightEntry> selected, float now)
+        private Slot SelectNext(IReadOnlyList<LightEntry> selected, double now)
         {
             Slot next = null;
-            Slot torch = null;
+            Slot moving = null;
             foreach (var light in selected)
             {
                 if (!light.Enabled || light.Shadows == ShadowMode.Off) continue;
@@ -177,27 +192,37 @@ namespace TSDynamicLights.Rendering
                 }
                 slot.LastUsed = now;
                 if (now < slot.RetryAfter) continue;
-                if (!MapReady(slot, light) || slot.Dirty || (slot.MiniatureDirty && now >= slot.NextMiniatureCapture))
+                if (!MapReady(slot, light) || slot.Dirty)
                 {
                     if (next == null || slot.LastCaptureFrame < next.LastCaptureFrame) next = slot;
                 }
-                else if (TorchMoved(slot, light, now) && (torch == null || slot.LastCaptureFrame < torch.LastCaptureFrame))
-                    torch = slot;
+                else if ((slot.MiniatureDirty && Due(now, slot.NextMiniatureCapture)) || TorchMoved(slot, light, now))
+                {
+                    if (moving == null || slot.LastCaptureFrame < moving.LastCaptureFrame) moving = slot;
+                }
             }
-            return next ?? torch;
+            return next ?? moving;
         }
 
-        private static Vector3 TorchOrigin(LightEntry light, float now) => light.IsTorch
-            ? light.Position + TorchFlicker.Offset(light.Id, now) : light.Position;
+        private static bool Due(double now, double deadline) => now + 0.000001 >= deadline;
 
-        private static bool TorchMoved(Slot slot, LightEntry light, float now) =>
-            light.IsTorch && now >= slot.NextTorchCapture &&
-            (TorchOrigin(light, now) - slot.CaptureOrigin).sqrMagnitude >= TorchCaptureStep * TorchCaptureStep;
+        private static double AdvanceDeadline(double deadline, double now, double interval)
+        {
+            // Preserve sub-frame lateness for the requested cadence, but skip missed ticks.
+            return deadline > 0 && Due(now, deadline) && now - deadline < interval
+                ? deadline + interval : now + interval;
+        }
+
+        private static Vector3 TorchOrigin(LightEntry light, double now) => light.IsTorch
+            ? light.Position + TorchFlicker.Offset(light.Id, (float)now) : light.Position;
+
+        private static bool TorchMoved(Slot slot, LightEntry light, double now) =>
+            light.IsTorch && Due(now, slot.NextTorchCapture) && TorchOrigin(light, now) != slot.CaptureOrigin;
 
         private static bool MapReady(Slot slot, LightEntry light) =>
             slot.Ready && slot.Cube != null && slot.Cube.IsCreated() && slot.Matches(light);
 
-        private void ReleaseIdle(float now)
+        private void ReleaseIdle(double now)
         {
             _expired.Clear();
             foreach (var pair in _slots)
@@ -227,7 +252,7 @@ namespace TSDynamicLights.Rendering
             slot.Cube = null;
         }
 
-        private bool TryEnsureCube(Slot slot, float now)
+        private bool TryEnsureCube(Slot slot, double now)
         {
             if (slot.Cube != null && slot.Cube.IsCreated()) return true;
             ReleaseCube(slot);

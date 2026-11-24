@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using BepInEx.Configuration;
 using BepInEx.Logging;
 using TSDynamicLights.Rendering;
 using UnityEngine;
@@ -13,6 +14,7 @@ namespace TSDynamicLights
         private static readonly MethodInfo SwitchTool = typeof(BoardToolManager).GetMethod("SwitchToTool",
             BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(BoardTool), typeof(BoardToolManager.Type) }, null);
         private readonly BoardLightStore _store;
+        private readonly ConfigEntry<int> _shadowRefreshRate;
         private readonly ManualLogSource _log;
         private readonly LightTransformGizmo _gizmo = new LightTransformGizmo();
         private readonly int _windowId = "TSDynamicLights.Editor".GetHashCode();
@@ -36,9 +38,10 @@ namespace TSDynamicLights
         private Texture2D _panel, _card, _accent, _hover;
         private GUIStyle _windowStyle, _cardStyle;
 
-        public LightEditor(BoardLightStore store, ManualLogSource log)
+        public LightEditor(BoardLightStore store, ConfigEntry<int> shadowRefreshRate, ManualLogSource log)
         {
             _store = store;
+            _shadowRefreshRate = shadowRefreshRate;
             _log = log;
         }
 
@@ -56,14 +59,19 @@ namespace TSDynamicLights
         public void SetEditingAccess(bool canEdit, int? receivedLights)
         {
             _receivedLights = receivedLights;
-            if (_canEdit && !canEdit)
-            {
-                FinishGizmo(cancel: true);
-                ReleaseTool();
-                Select(null);
-                _mode = ActionMode.None;
-            }
+            if (_canEdit == canEdit) return;
             _canEdit = canEdit;
+            if (canEdit)
+            {
+                if (_open && _ready) ClaimTool();
+                return;
+            }
+            FinishGizmo(cancel: true);
+            bool wasOpen = _open;
+            ReleaseTool();
+            _open = wasOpen;
+            Select(null);
+            _mode = ActionMode.None;
         }
 
         public void Toggle(bool boardAvailable)
@@ -276,7 +284,7 @@ namespace TSDynamicLights
         {
             if (!_open) return;
             SetupStyles();
-            _window.height = Mathf.Clamp(Screen.height - 100, 390, 680);
+            _window.height = _ready && _canEdit ? Mathf.Clamp(Screen.height - 100, 390, 680) : 202f;
             _window.x = Mathf.Clamp(_window.x, 0, Mathf.Max(0, Screen.width - _window.width));
             _window.y = Mathf.Clamp(_window.y, 0, Mathf.Max(0, Screen.height - _window.height));
             if (_ready && _canEdit && Event.current.type == EventType.Repaint)
@@ -302,6 +310,8 @@ namespace TSDynamicLights
             GUILayout.EndHorizontal();
             GUILayout.Space(3);
             DrawRendererStatus();
+            GUILayout.Space(6);
+            DrawShadowRefreshRate();
             GUILayout.Space(11);
             if (!_ready)
             {
@@ -362,6 +372,23 @@ namespace TSDynamicLights
                 GUILayout.EndScrollView();
             }
             GUI.DragWindow(new Rect(0, 0, _window.width - 42, 38));
+        }
+
+        private void DrawShadowRefreshRate()
+        {
+            GUILayout.BeginHorizontal(_cardStyle);
+            GUILayout.Label("Обновление теней", _body);
+            GUILayout.FlexibleSpace();
+            RefreshRateButton(30, "30 Гц");
+            RefreshRateButton(60, "60 Гц");
+            GUILayout.EndHorizontal();
+        }
+
+        private void RefreshRateButton(int rate, string label)
+        {
+            var style = _shadowRefreshRate.Value == rate ? _selectedButton : _button;
+            if (GUILayout.Button(label, style, GUILayout.Width(58)) && _shadowRefreshRate.Value != rate)
+                _shadowRefreshRate.Value = rate;
         }
 
         private void DrawInspector(LightEntry light)

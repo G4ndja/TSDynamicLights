@@ -16,8 +16,9 @@ namespace TSDynamicLights
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
         public const string PluginName = "TSDynamicLights";
-        public const string Version = "0.1.9";
+        public const string Version = "0.1.10";
         private ConfigEntry<KeyCode> _menuKey;
+        private ConfigEntry<int> _shadowRefreshRate;
         private BoardLightStore _store;
         private LightEditor _editor;
         private LightRenderer _renderer;
@@ -33,6 +34,8 @@ namespace TSDynamicLights
             _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.F8, "Открыть окно источников света.");
             var resolution = Config.Bind("Тени", "Resolution", 512, new ConfigDescription(
                 "Разрешение грани карты теней.", new AcceptableValueList<int>(256, 512, 1024)));
+            _shadowRefreshRate = Config.Bind("Тени", "ShadowRefreshRate", 30, new ConfigDescription(
+                "Локальная частота обновления движущихся теней.", new AcceptableValueList<int>(30, 60)));
             var shadowDistance = Config.Bind("DistanceLOD", "ShadowDistance", 64f, new ConfigDescription(
                 "Расстояние от камеры до границы радиуса источника, после которого тени отключаются.",
                 new AcceptableValueRange<float>(4f, 256f)));
@@ -42,7 +45,7 @@ namespace TSDynamicLights
             _store = new BoardLightStore(Path.Combine(Paths.ConfigPath, "TSDynamicLights", "boards"), Logger);
             _lightSession = new LightSyncSession(_store, Logger);
             _lightSync = new LightPhotonSync(_lightSession, Logger);
-            _editor = new LightEditor(_store, Logger);
+            _editor = new LightEditor(_store, _shadowRefreshRate, Logger);
             _shadows = new ShadowCache(resolution.Value, Logger);
             _loginBadge = new LoginModBadge(PluginName, Version, Logger);
             try
@@ -85,6 +88,7 @@ namespace TSDynamicLights
 
             _editor.SetBoardAvailable(camera != null);
             _shadows.UseBoard(camera != null ? BoardSessionManager.BoardPresentation : null);
+            _shadows.SetRefreshRate(_shadowRefreshRate.Value);
             _renderer?.Render(camera, canEdit ? _store.Lights : _lightSession.Remote, _shadows);
             _editor.RendererStatus(camera, _renderer, _shadows);
         }
