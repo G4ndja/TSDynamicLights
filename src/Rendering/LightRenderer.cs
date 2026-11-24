@@ -14,14 +14,17 @@ namespace TSDynamicLights.Rendering
             public readonly float LightWeight;
             public readonly float ShadowWeight;
             public readonly RenderTexture Map;
+            public readonly Vector3 ShadowOrigin;
 
-            public VisibleLight(LightEntry light, Vector4 rect, float lightWeight, float shadowWeight, RenderTexture map)
+            public VisibleLight(LightEntry light, Vector4 rect, float lightWeight, float shadowWeight,
+                RenderTexture map, Vector3 shadowOrigin)
             {
                 Light = light;
                 Rect = rect;
                 LightWeight = lightWeight;
                 ShadowWeight = shadowWeight;
                 Map = map;
+                ShadowOrigin = shadowOrigin;
             }
         }
 
@@ -116,9 +119,10 @@ namespace TSDynamicLights.Rendering
                 float lightWeight = Mathf.Clamp01((_lightDistance - distance) / Mathf.Min(12f, _lightDistance * 0.15f));
                 float shadowWeight = light.Shadows == ShadowMode.Off ? 0f
                     : Mathf.Clamp01((_shadowDistance - distance) / Mathf.Min(8f, _shadowDistance * 0.15f));
-                var map = shadowWeight > 0f ? _shadows.Map(light) : null;
+                Vector3 shadowOrigin = default;
+                var map = shadowWeight > 0f ? _shadows.Map(light, out shadowOrigin) : null;
                 if (map != null) Shadowed++;
-                _visible.Add(new VisibleLight(light, rect, lightWeight, shadowWeight, map));
+                _visible.Add(new VisibleLight(light, rect, lightWeight, shadowWeight, map, shadowOrigin));
                 if (shadowWeight > 0f) _selectedShadows.Add(light);
             }
 
@@ -149,11 +153,10 @@ namespace TSDynamicLights.Rendering
                 Vector3 dir = light.Direction;
                 var color = linear ? light.Color.linear : light.Color;
                 float intensity = light.Intensity * item.LightWeight;
-                Vector3 torchOffset = Vector3.zero;
                 bool torch = light.IsTorch;
                 if (torch)
                 {
-                    TorchFlicker.Sample(light.Id, time, color, linear, out torchOffset, out Color flickerColor,
+                    TorchFlicker.Sample(light.Id, time, color, linear, out Vector3 torchOffset, out Color flickerColor,
                         out float flickerIntensity);
                     pos += torchOffset;
                     color = flickerColor;
@@ -168,7 +171,8 @@ namespace TSDynamicLights.Rendering
                 _properties.SetVector(ColorId, new Vector4(color.r, color.g, color.b, intensity));
                 _properties.SetVector(ShadowId, new Vector4(map == null ? 0 : (int)light.Shadows,
                     1f / _shadows.Resolution, light.EmitterRadius, 1f - item.ShadowWeight));
-                _properties.SetVector(TorchOffsetId, new Vector4(torchOffset.x, torchOffset.y, torchOffset.z,
+                Vector3 delta = torch && map != null ? pos - item.ShadowOrigin : Vector3.zero;
+                _properties.SetVector(TorchOffsetId, new Vector4(delta.x, delta.y, delta.z,
                     torch && map != null ? 1f : 0f));
                 if (map != null) _properties.SetTexture(ShadowMapId, map);
                 _commands.DrawProcedural(Matrix4x4.identity, _material, 0, MeshTopology.Triangles, 6, 1, _properties);

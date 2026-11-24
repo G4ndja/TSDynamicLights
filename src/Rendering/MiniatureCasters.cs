@@ -106,10 +106,9 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        public void Record(CommandBuffer commands, LightEntry light, Material material)
+        public void Record(CommandBuffer commands, LightEntry light, Vector3 position, Material material)
         {
-            Bounds influence = LightVolume.Bounds(light);
-            Vector3 position = light.Position;
+            Bounds influence = LightVolume.Bounds(light, position);
             float rangeSq = light.Range * light.Range;
             foreach (var caster in _casters.Values)
             {

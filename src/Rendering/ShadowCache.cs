@@ -12,12 +12,15 @@ namespace TSDynamicLights.Rendering
     {
         private const float IdleSeconds = 5f;
         private const float AllocationRetrySeconds = 5f;
+        private const float TorchCaptureInterval = 1f / 12f;
+        private const float TorchCaptureStep = 0.012f;
 
         private sealed class Slot
         {
             public LightEntry Owner;
             public RenderTexture Cube;
             public Vector3 Position;
+            public Vector3 CaptureOrigin;
             public Vector3 Direction;
             public float Range;
             public float Angle;
@@ -26,26 +29,32 @@ namespace TSDynamicLights.Rendering
             public bool Dirty;
             public bool MiniatureDirty;
             public bool Ready;
+            public bool Torch;
             public float LastUsed;
             public int LastCaptureFrame = -1;
             public float NextMiniatureCapture;
+            public float NextTorchCapture;
             public float RetryAfter;
 
             public bool Matches(LightEntry light) => Position == light.Position && Range == light.Range &&
-                Kind == light.Kind && (Kind == LightKind.Point || (Direction == light.Direction && Angle == light.Angle));
+                Torch == light.IsTorch && Kind == light.Kind &&
+                (Kind == LightKind.Point || (Direction == light.Direction && Angle == light.Angle));
 
-            public void CaptureState(LightEntry light, float now)
+            public void CaptureState(LightEntry light, float now, Vector3 origin, bool boardRefreshed)
             {
                 Position = light.Position;
+                CaptureOrigin = origin;
                 Range = light.Range;
                 Direction = light.Direction;
                 Angle = light.Angle;
                 Kind = light.Kind;
-                Influence = LightVolume.Bounds(light);
+                Influence = LightVolume.Bounds(light, origin);
+                Torch = light.IsTorch;
                 Dirty = false;
                 MiniatureDirty = false;
                 LastCaptureFrame = Time.frameCount;
                 NextMiniatureCapture = now + 1f / 30f;
+                if (boardRefreshed) NextTorchCapture = now + TorchCaptureInterval;
                 Ready = true;
             }
         }
@@ -108,6 +117,8 @@ namespace TSDynamicLights.Rendering
             {
                 EnsureResources();
                 var light = next.Owner;
+                bool refreshBoard = !MapReady(next, light) || next.Dirty || TorchMoved(next, light, now);
+                Vector3 origin = refreshBoard ? TorchOrigin(light, now) : next.CaptureOrigin;
                 _camera.farClipPlane = light.Range;
                 _camera.backgroundColor = new Color(3f * light.Range * light.Range + 1f, 0f, 0f, 0f);
                 if (_capture.UsesCamera)
@@ -125,13 +136,13 @@ namespace TSDynamicLights.Rendering
                         SharedBatchRenderer.SetBatchShadowRenderingState(true);
                     }
                 }
-                else if (MapReady(next, light) && !next.Dirty)
-                    _capture.RefreshMiniatures(_camera, next.Cube, light, _minis, miniatureMaterial);
+                else if (!refreshBoard)
+                    _capture.RefreshMiniatures(_camera, next.Cube, light, origin, _minis, miniatureMaterial);
                 else
                     Render();
 
-                next.CaptureState(light, now);
-                void Render() => _capture.Capture(_board, _camera, light, next.Cube, _occluder, _floor,
+                next.CaptureState(light, now, origin, refreshBoard);
+                void Render() => _capture.Capture(_board, _camera, light, origin, next.Cube, _occluder, _floor,
                     _floorMaterial, _minis, miniatureMaterial);
             }
             catch (Exception ex)
@@ -141,14 +152,21 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        public RenderTexture Map(LightEntry light)
+        public RenderTexture Map(LightEntry light, out Vector3 origin)
         {
-            return !_failed && _slots.TryGetValue(light, out Slot slot) && MapReady(slot, light) ? slot.Cube : null;
+            if (!_failed && _slots.TryGetValue(light, out Slot slot) && MapReady(slot, light))
+            {
+                origin = slot.CaptureOrigin;
+                return slot.Cube;
+            }
+            origin = default;
+            return null;
         }
 
         private Slot SelectNext(IReadOnlyList<LightEntry> selected, float now)
         {
             Slot next = null;
+            Slot torch = null;
             foreach (var light in selected)
             {
                 if (!light.Enabled || light.Shadows == ShadowMode.Off) continue;
@@ -159,13 +177,22 @@ namespace TSDynamicLights.Rendering
                 }
                 slot.LastUsed = now;
                 if (now < slot.RetryAfter) continue;
-                if (MapReady(slot, light) && !slot.Dirty && !(slot.MiniatureDirty && now >= slot.NextMiniatureCapture))
-                    continue;
-                if (next == null || slot.LastCaptureFrame < next.LastCaptureFrame)
-                    next = slot;
+                if (!MapReady(slot, light) || slot.Dirty || (slot.MiniatureDirty && now >= slot.NextMiniatureCapture))
+                {
+                    if (next == null || slot.LastCaptureFrame < next.LastCaptureFrame) next = slot;
+                }
+                else if (TorchMoved(slot, light, now) && (torch == null || slot.LastCaptureFrame < torch.LastCaptureFrame))
+                    torch = slot;
             }
-            return next;
+            return next ?? torch;
         }
+
+        private static Vector3 TorchOrigin(LightEntry light, float now) => light.IsTorch
+            ? light.Position + TorchFlicker.Offset(light.Id, now) : light.Position;
+
+        private static bool TorchMoved(Slot slot, LightEntry light, float now) =>
+            light.IsTorch && now >= slot.NextTorchCapture &&
+            (TorchOrigin(light, now) - slot.CaptureOrigin).sqrMagnitude >= TorchCaptureStep * TorchCaptureStep;
 
         private static bool MapReady(Slot slot, LightEntry light) =>
             slot.Ready && slot.Cube != null && slot.Cube.IsCreated() && slot.Matches(light);

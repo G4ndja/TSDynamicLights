@@ -67,7 +67,7 @@ namespace TSDynamicLights.Rendering
                     new Vector3(range * 4f, 1f, range * 4f)), floorMaterial, 0, 0);
             }
 
-            RecordMiniatures(minis, light, miniatureMaterial);
+            RecordMiniatures(minis, light, eye, miniatureMaterial);
 
             if (!UsesCamera)
             {
@@ -100,19 +100,19 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        public void RefreshMiniatures(Camera camera, RenderTexture target, LightEntry light,
+        public void RefreshMiniatures(Camera camera, RenderTexture target, LightEntry light, Vector3 eye,
             MiniatureCasters minis, Material material)
         {
-            RecordMiniatures(minis, light, material);
-            RenderFacesDirectly(camera, light.Position, target, LightVolume.ShadowFaces(light), false, false);
+            RecordMiniatures(minis, light, eye, material);
+            RenderFacesDirectly(camera, eye, target, LightVolume.ShadowFaces(light), false, false);
         }
 
-        private void RecordMiniatures(MiniatureCasters minis, LightEntry light, Material material)
+        private void RecordMiniatures(MiniatureCasters minis, LightEntry light, Vector3 eye, Material material)
         {
             _miniatures.Clear();
             if (material == null) return;
             _miniatures.DrawProcedural(Matrix4x4.identity, material, 1, MeshTopology.Triangles, 3);
-            minis?.Record(_miniatures, light, material);
+            minis?.Record(_miniatures, light, eye, material);
         }
 
         // Match the built-in cubemap camera's exact face basis. Approximating the 90-degree

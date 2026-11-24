@@ -47,21 +47,20 @@ namespace TSDynamicLights.Rendering
 
         public bool UsesCamera => _draw.UsesCamera;
 
-        public void RefreshMiniatures(Camera camera, RenderTexture target, LightEntry light,
-            MiniatureCasters minis, Material material) => _draw.RefreshMiniatures(camera, target, light, minis, material);
+        public void RefreshMiniatures(Camera camera, RenderTexture target, LightEntry light, Vector3 eye,
+            MiniatureCasters minis, Material material) => _draw.RefreshMiniatures(camera, target, light, eye, minis, material);
 
-        public void Capture(BoardPresentation board, Camera camera, LightEntry light,
+        public void Capture(BoardPresentation board, Camera camera, LightEntry light, Vector3 eye,
             RenderTexture target, Material occluder, Mesh floor, Material floorMaterial,
             MiniatureCasters minis, Material miniatureMaterial)
         {
-            Vector3 eye = light.Position;
             float range = light.Range;
             int faces = LightVolume.ShadowFaces(light);
             int meshCount = PlaceableManager.AssetMeshRendererCount;
             if (meshCount > _counts.Length) ResizeCatalog(meshCount);
             Array.Clear(_counts, 0, meshCount);
             _visible.Clear();
-            var bounds = LightVolume.Bounds(light);
+            var bounds = LightVolume.Bounds(light, eye);
             var zones = _zones.GetBufferUnsafe(out int length);
             int total = 0;
             for (int z = 0; z < length; ++z)

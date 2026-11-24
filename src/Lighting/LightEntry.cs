@@ -133,9 +133,10 @@ namespace TSDynamicLights
             Vector3.right, Vector3.left, Vector3.up, Vector3.down, Vector3.forward, Vector3.back
         };
 
-        public static Bounds Bounds(LightEntry light)
+        public static Bounds Bounds(LightEntry light) => Bounds(light, light.Position);
+
+        public static Bounds Bounds(LightEntry light, Vector3 position)
         {
-            Vector3 position = light.Position;
             float range = light.Range;
             if (light.Kind == LightKind.Point)
                 return new Bounds(position, Vector3.one * (2f * range));
