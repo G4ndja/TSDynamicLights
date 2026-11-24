@@ -16,6 +16,8 @@ namespace TSDynamicLights.Rendering
             public Matrix4x4 Pose;
             public Bounds Bounds;
             public bool HasBounds;
+            public int ChildCount;
+            public float NextRendererScan;
             public float NextAnimationUpdate;
             public int LastSeen;
         }
@@ -32,9 +34,11 @@ namespace TSDynamicLights.Rendering
                 foreach (var asset in CreaturePresenter.GetTempReadOnlyViewOfAllCreatureAssets())
                 {
                     if (asset == null || !asset.IsVisible || asset.IsExplicitlyHidden ||
-                        !asset.TryGetActiveMorphVisualRootTransform(out Transform root) || root == null)
+                        !asset.TryGetActiveMorph(out CreatureMorph morph) || morph == null || !morph.HasLoaded)
                         continue;
-                    Track(asset, root, invalidate, now);
+
+                    Transform root = morph.VisualRootTransform;
+                    if (root != null) Track(asset, root, invalidate, now);
                 }
             }
 
@@ -58,12 +62,17 @@ namespace TSDynamicLights.Rendering
                 _casters.Add(asset, caster);
             }
             caster.LastSeen = _scan;
-            bool replaced = caster.Root != root;
-            if (replaced)
+            int childCount = root.childCount;
+            bool refresh = caster.Root != root || childCount != caster.ChildCount ||
+                (!caster.HasBounds && now >= caster.NextRendererScan);
+            if (refresh)
             {
                 ReleaseMeshes(caster);
                 caster.Root = root;
+                caster.ChildCount = childCount;
                 root.GetComponentsInChildren(true, caster.Renderers);
+                // A loaded asset can publish its nested renderers after the first scan.
+                caster.NextRendererScan = now + 0.25f;
             }
 
             Bounds bounds = default;
@@ -72,13 +81,15 @@ namespace TSDynamicLights.Rendering
             foreach (var renderer in caster.Renderers)
             {
                 if (!Renderable(renderer)) continue;
-                if (hasBounds) bounds.Encapsulate(renderer.bounds);
-                else { bounds = renderer.bounds; hasBounds = true; }
+                Bounds rendererBounds = renderer.bounds;
+                if (rendererBounds.extents.sqrMagnitude < 0.0000001f) continue;
+                if (hasBounds) bounds.Encapsulate(rendererBounds);
+                else { bounds = rendererBounds; hasBounds = true; }
                 skinned |= renderer is SkinnedMeshRenderer;
             }
 
             Matrix4x4 pose = root.localToWorldMatrix;
-            bool changed = replaced || hasBounds != caster.HasBounds || !Near(pose, caster.Pose) ||
+            bool changed = refresh || hasBounds != caster.HasBounds || !Near(pose, caster.Pose) ||
                 (bounds.center - caster.Bounds.center).sqrMagnitude > 0.000025f ||
                 (bounds.extents - caster.Bounds.extents).sqrMagnitude > 0.000025f;
             bool animated = skinned && now >= caster.NextAnimationUpdate;
