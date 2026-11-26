@@ -8,28 +8,95 @@ namespace TSDynamicLights.Rendering
 {
     internal sealed class MiniatureCasters : IDisposable
     {
-        private sealed class Caster
+        internal readonly struct LightCoverage
         {
-            public Transform Root;
+            private readonly Bounds _bounds;
+            private readonly Vector3 _origin;
+            private readonly float _rangeSquared;
+
+            public LightCoverage(LightEntry light)
+            {
+                _origin = light.Position;
+                _bounds = LightVolume.Bounds(light, _origin);
+                float motion = light.IsTorch ? TorchFlicker.MotionRadius : 0f;
+                _bounds.Expand(2f * motion);
+                float range = light.Range + motion;
+                _rangeSquared = range * range;
+            }
+
+            public bool Intersects(Bounds bounds) =>
+                _bounds.Intersects(bounds) && bounds.SqrDistance(_origin) <= _rangeSquared;
+        }
+
+        private sealed class SkinPose
+        {
+            private readonly Transform[] _bones;
+            private readonly Matrix4x4[] _matrices;
+            private readonly float[] _weights;
+
+            public SkinPose(SkinnedMeshRenderer skin)
+            {
+                _bones = skin.bones;
+                _matrices = new Matrix4x4[_bones.Length];
+                _weights = new float[skin.sharedMesh.blendShapeCount];
+            }
+
+            public bool Sample(SkinnedMeshRenderer skin)
+            {
+                bool changed = false;
+                for (int i = 0; i < _bones.Length; ++i)
+                {
+                    Matrix4x4 pose = _bones[i] != null ? _bones[i].localToWorldMatrix : default;
+                    if (Near(pose, _matrices[i])) continue;
+                    _matrices[i] = pose;
+                    changed = true;
+                }
+                for (int i = 0; i < _weights.Length; ++i)
+                {
+                    float weight = skin.GetBlendShapeWeight(i);
+                    if (Mathf.Abs(weight - _weights[i]) < 0.001f) continue;
+                    _weights[i] = weight;
+                    changed = true;
+                }
+                return changed;
+            }
+        }
+
+        private sealed class Caster : IGmOverlayRendererVisitor
+        {
+            public CreatureMorph Morph;
             public readonly List<Renderer> Renderers = new List<Renderer>();
-            public readonly Dictionary<SkinnedMeshRenderer, Mesh> Baked = new Dictionary<SkinnedMeshRenderer, Mesh>();
-            public Matrix4x4 Pose;
+            public readonly List<(Renderer Renderer, Bounds Bounds)> Samples =
+                new List<(Renderer, Bounds)>();
+            public readonly List<(Renderer Renderer, Matrix4x4 Matrix)> Poses =
+                new List<(Renderer, Matrix4x4)>();
+            public readonly Dictionary<SkinnedMeshRenderer, (Mesh Mesh, SkinPose Pose)> Skins =
+                new Dictionary<SkinnedMeshRenderer, (Mesh, SkinPose)>();
+            public readonly Dictionary<SkinnedMeshRenderer, (Mesh Mesh, int Frame)> Baked =
+                new Dictionary<SkinnedMeshRenderer, (Mesh, int)>();
             public Bounds Bounds;
             public bool HasBounds;
-            public int ChildCount;
-            public float NextRendererScan;
-            public float NextAnimationUpdate;
+            public Bounds VisualBounds;
+            public bool HasVisualBounds;
+            public double NextAnimationUpdate;
             public int LastSeen;
+
+            public void Visit(Renderer renderer) => Renderers.Add(renderer);
         }
 
         private readonly Dictionary<CreatureBoardAsset, Caster> _casters = new Dictionary<CreatureBoardAsset, Caster>();
         private readonly List<CreatureBoardAsset> _removed = new List<CreatureBoardAsset>();
+        private readonly List<LightCoverage> _captureLights = new List<LightCoverage>();
+        private readonly List<(Renderer Renderer, int Submeshes)> _receivers = new List<(Renderer, int)>();
         private int _scan;
 
-        public bool Any => _casters.Count != 0;
-
-        public void Update(Action<Bounds> invalidate, float now)
+        public void Update(IReadOnlyList<LightEntry> lights, Action<Bounds> invalidate, double now, double animationInterval)
         {
+            _captureLights.Clear();
+            foreach (var light in lights)
+                if (light.Enabled && light.Shadows != ShadowMode.Off)
+                    _captureLights.Add(new LightCoverage(light));
+
             ++_scan;
             if (CreaturePresenter.HasInstance)
             {
@@ -39,8 +106,7 @@ namespace TSDynamicLights.Rendering
                         !asset.TryGetActiveMorph(out CreatureMorph morph) || morph == null || !morph.HasLoaded)
                         continue;
 
-                    Transform root = morph.VisualRootTransform;
-                    if (root != null) Track(asset, root, invalidate, now);
+                    Track(asset, morph, invalidate, now, animationInterval);
                 }
             }
 
@@ -56,7 +122,8 @@ namespace TSDynamicLights.Rendering
             foreach (var asset in _removed) _casters.Remove(asset);
         }
 
-        private void Track(CreatureBoardAsset asset, Transform root, Action<Bounds> invalidate, float now)
+        private void Track(CreatureBoardAsset asset, CreatureMorph morph, Action<Bounds> invalidate, double now,
+            double animationInterval)
         {
             if (!_casters.TryGetValue(asset, out Caster caster))
             {
@@ -64,49 +131,98 @@ namespace TSDynamicLights.Rendering
                 _casters.Add(asset, caster);
             }
             caster.LastSeen = _scan;
-            int childCount = root.childCount;
-            bool refresh = caster.Root != root || childCount != caster.ChildCount ||
-                (!caster.HasBounds && now >= caster.NextRendererScan);
-            if (refresh)
+            bool changed = caster.Morph != morph;
+            if (changed)
             {
                 ReleaseMeshes(caster);
-                caster.Root = root;
-                caster.ChildCount = childCount;
-                root.GetComponentsInChildren(true, caster.Renderers);
-                // A loaded asset can publish its nested renderers after the first scan.
-                caster.NextRendererScan = now + 0.25f;
+                caster.Morph = morph;
+                caster.NextAnimationUpdate = now;
+            }
+            caster.Renderers.Clear();
+            caster.Samples.Clear();
+            asset.VisitActiveHighlightableRenderers(caster);
+
+            caster.HasVisualBounds = false;
+            foreach (var renderer in caster.Renderers)
+            {
+                if (!Renderable(renderer))
+                    continue;
+                // This uses the game's registered renderers, including the base and any animated
+                // geometry that protrudes beyond the creature's nominal dimensions.
+                Bounds rendererBounds = renderer.bounds;
+                caster.Samples.Add((renderer, rendererBounds));
+                if (caster.HasVisualBounds) caster.VisualBounds.Encapsulate(rendererBounds);
+                else { caster.VisualBounds = rendererBounds; caster.HasVisualBounds = true; }
+            }
+
+            if (!caster.HasVisualBounds || !IntersectsLight(caster.VisualBounds, _captureLights))
+            {
+                if (caster.HasBounds)
+                {
+                    invalidate(caster.Bounds);
+                    caster.HasBounds = false;
+                    caster.Poses.Clear();
+                    caster.NextAnimationUpdate = now;
+                }
+                return;
             }
 
             Bounds bounds = default;
             bool hasBounds = false;
-            bool skinned = false;
-            foreach (var renderer in caster.Renderers)
+            bool sampleAnimation = now >= caster.NextAnimationUpdate;
+            int count = 0;
+            foreach (var (renderer, rendererBounds) in caster.Samples)
             {
-                if (!Renderable(renderer)) continue;
-                Bounds rendererBounds = renderer.bounds;
+                if (!Casts(renderer)) continue;
                 if (rendererBounds.extents.sqrMagnitude < 0.0000001f) continue;
+                Matrix4x4 pose = renderer.localToWorldMatrix;
+                if (count == caster.Poses.Count)
+                {
+                    caster.Poses.Add((renderer, pose));
+                    changed = true;
+                }
+                else if (caster.Poses[count].Renderer != renderer || !Near(pose, caster.Poses[count].Matrix))
+                {
+                    caster.Poses[count] = (renderer, pose);
+                    changed = true;
+                }
+                ++count;
                 if (hasBounds) bounds.Encapsulate(rendererBounds);
                 else { bounds = rendererBounds; hasBounds = true; }
-                skinned |= renderer is SkinnedMeshRenderer;
+                if (sampleAnimation && renderer is SkinnedMeshRenderer skin)
+                {
+                    if (!caster.Skins.TryGetValue(skin, out var tracked) || tracked.Mesh != skin.sharedMesh)
+                    {
+                        tracked = (skin.sharedMesh, new SkinPose(skin));
+                        caster.Skins[skin] = tracked;
+                        changed = true;
+                    }
+                    changed |= tracked.Pose.Sample(skin);
+                }
             }
 
-            Matrix4x4 pose = root.localToWorldMatrix;
-            bool changed = refresh || hasBounds != caster.HasBounds || !Near(pose, caster.Pose) ||
+            if (count < caster.Poses.Count)
+            {
+                caster.Poses.RemoveRange(count, caster.Poses.Count - count);
+                changed = true;
+            }
+            changed |= hasBounds != caster.HasBounds ||
                 (bounds.center - caster.Bounds.center).sqrMagnitude > 0.000025f ||
                 (bounds.extents - caster.Bounds.extents).sqrMagnitude > 0.000025f;
-            bool animated = skinned && now >= caster.NextAnimationUpdate;
-            if (changed || animated)
+            if (sampleAnimation)
+                caster.NextAnimationUpdate = now - caster.NextAnimationUpdate < animationInterval
+                    ? caster.NextAnimationUpdate + animationInterval : now + animationInterval;
+
+            if (changed)
             {
-                if (caster.HasBounds && changed) invalidate(caster.Bounds);
+                if (caster.HasBounds) invalidate(caster.Bounds);
                 if (hasBounds) invalidate(bounds);
-                caster.Pose = pose;
                 caster.Bounds = bounds;
                 caster.HasBounds = hasBounds;
-                if (skinned) caster.NextAnimationUpdate = now + 0.1f;
             }
         }
 
-        public void Record(CommandBuffer commands, LightEntry light, Vector3 position, Material material)
+        public void Record(CommandBuffer[] faces, LightEntry light, Vector3 position, int faceMask, Material material)
         {
             Bounds influence = LightVolume.Bounds(light, position);
             float rangeSq = light.Range * light.Range;
@@ -116,19 +232,28 @@ namespace TSDynamicLights.Rendering
                     caster.Bounds.SqrDistance(position) > rangeSq)
                     continue;
 
-                foreach (var renderer in caster.Renderers)
+                foreach (var (renderer, bounds) in caster.Samples)
                 {
-                    if (!Renderable(renderer)) continue;
+                    int visibleFaces = CubemapFaceCommands.IntersectingFaces(bounds, position, faceMask);
+                    if (visibleFaces == 0) continue;
+                    if (!Casts(renderer)) continue;
                     Mesh mesh;
                     if (renderer is SkinnedMeshRenderer skin)
                     {
-                        if (!caster.Baked.TryGetValue(skin, out mesh))
+                        if (!caster.Baked.TryGetValue(skin, out var baked))
                         {
                             mesh = new Mesh { name = "Dynamic Lights miniature shadow", hideFlags = HideFlags.HideAndDontSave };
                             mesh.MarkDynamic();
-                            caster.Baked.Add(skin, mesh);
+                            baked = (mesh, -1);
                         }
-                        skin.BakeMesh(mesh);
+                        mesh = baked.Mesh;
+                        if (baked.Frame != Time.frameCount)
+                        {
+                            // Bake with useScale: true so vertices stay in local space and do not
+                            // double-apply lossyScale when drawn with renderer.localToWorldMatrix.
+                            skin.BakeMesh(mesh, true);
+                            caster.Baked[skin] = (mesh, Time.frameCount);
+                        }
                     }
                     else
                     {
@@ -137,46 +262,76 @@ namespace TSDynamicLights.Rendering
                     }
 
                     if (mesh == null) continue;
-                    for (int submesh = 0; submesh < mesh.subMeshCount; ++submesh)
-                        commands.DrawMesh(mesh, renderer.localToWorldMatrix, material, submesh, 2);
+                    int count = mesh.subMeshCount;
+                    Matrix4x4 pose = renderer.localToWorldMatrix;
+                    for (int face = 0; face < faces.Length; ++face)
+                    {
+                        if ((visibleFaces & (1 << face)) == 0) continue;
+                        for (int submesh = 0; submesh < count; ++submesh)
+                            faces[face].DrawMesh(mesh, pose, material, submesh, 2);
+                    }
                 }
             }
         }
 
-        public void RecordReceivers(CommandBuffer commands, Plane[] planes, Material material)
+        public bool CollectReceivers(Plane[] planes, IReadOnlyList<LightCoverage> lights)
         {
+            _receivers.Clear();
+            if (lights.Count == 0) return false;
             foreach (var caster in _casters.Values)
             {
-                if (!caster.HasBounds || !GeometryUtility.TestPlanesAABB(planes, caster.Bounds)) continue;
-                foreach (var renderer in caster.Renderers)
+                if (!caster.HasVisualBounds || !GeometryUtility.TestPlanesAABB(planes, caster.VisualBounds) ||
+                    !IntersectsLight(caster.VisualBounds, lights))
+                    continue;
+                foreach (var (renderer, bounds) in caster.Samples)
                 {
+                    if (!GeometryUtility.TestPlanesAABB(planes, bounds) || !IntersectsLight(bounds, lights)) continue;
                     if (!Renderable(renderer)) continue;
                     Mesh mesh = renderer is SkinnedMeshRenderer skin ? skin.sharedMesh :
                         renderer.GetComponent<MeshFilter>()?.sharedMesh;
-                    if (mesh == null) continue;
-                    for (int submesh = 0; submesh < mesh.subMeshCount; ++submesh)
-                        commands.DrawRenderer(renderer, material, submesh, 3);
+                    if (mesh != null && mesh.subMeshCount > 0)
+                        _receivers.Add((renderer, mesh.subMeshCount));
                 }
             }
+            return _receivers.Count != 0;
+        }
+
+        public void RecordReceivers(CommandBuffer commands, Material material)
+        {
+            foreach (var (renderer, submeshes) in _receivers)
+                for (int submesh = 0; submesh < submeshes; ++submesh)
+                    commands.DrawRenderer(renderer, material, submesh, 3);
+        }
+
+        private static bool IntersectsLight(Bounds bounds, IReadOnlyList<LightCoverage> lights)
+        {
+            for (int i = 0; i < lights.Count; ++i)
+                if (lights[i].Intersects(bounds)) return true;
+            return false;
         }
 
         private static bool Renderable(Renderer renderer) =>
             renderer != null && renderer.enabled && !renderer.forceRenderingOff && renderer.gameObject.activeInHierarchy &&
             (renderer is MeshRenderer || (renderer is SkinnedMeshRenderer skin && skin.sharedMesh != null));
 
+        private static bool Casts(Renderer renderer) => Renderable(renderer) &&
+            renderer.shadowCastingMode != ShadowCastingMode.Off;
+
         private static bool Near(Matrix4x4 left, Matrix4x4 right)
         {
             for (int column = 0; column < 4; ++column)
-                if ((left.GetColumn(column) - right.GetColumn(column)).sqrMagnitude > 0.000025f)
+                if ((left.GetColumn(column) - right.GetColumn(column)).sqrMagnitude > 0.00000025f)
                     return false;
             return true;
         }
 
         private static void ReleaseMeshes(Caster caster)
         {
-            foreach (var mesh in caster.Baked.Values) Object.Destroy(mesh);
+            foreach (var baked in caster.Baked.Values) Object.Destroy(baked.Mesh);
             caster.Baked.Clear();
+            caster.Skins.Clear();
             caster.Renderers.Clear();
+            caster.Samples.Clear();
         }
 
         public void Dispose()
@@ -184,6 +339,8 @@ namespace TSDynamicLights.Rendering
             foreach (var caster in _casters.Values) ReleaseMeshes(caster);
             _casters.Clear();
             _removed.Clear();
+            _captureLights.Clear();
+            _receivers.Clear();
         }
     }
 }

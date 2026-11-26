@@ -4,8 +4,8 @@ using UnityEngine.Rendering;
 
 namespace TSDynamicLights.Rendering
 {
-    // The instance offsets and mesh list usually stay the same while the eye moves inside a zone.
-    // The commands keep references to the buffers. Their counts and transforms are filled anew on GPU.
+    // Executes cubemap shadow face draws using per-light cached indirect buffers and
+    // shared floor/miniature command buffers.
     internal sealed class CubemapFaceCommands : IDisposable
     {
         private static readonly int MasterTransforms = Shader.PropertyToID("TS_Zone_MasterTransformBuffer");
@@ -26,38 +26,31 @@ namespace TSDynamicLights.Rendering
             Quaternion.Euler(-90, 0, 0), Quaternion.Euler(90, 0, 0),
             Quaternion.identity, Quaternion.Euler(0, -180, 0)
         };
-        private readonly CommandBuffer[] _faces = new CommandBuffer[6];
         private readonly CommandBuffer _floor = new CommandBuffer { name = "Dynamic lights floor" };
-        private readonly CommandBuffer _miniatures = new CommandBuffer { name = "Dynamic lights miniature depths" };
-        private readonly MaterialPropertyBlock _properties = new MaterialPropertyBlock();
+        private readonly CommandBuffer[] _miniatures = new CommandBuffer[6];
 
         public bool UsesCamera { get; } = SystemInfo.graphicsDeviceType != GraphicsDeviceType.Direct3D11;
 
         public CubemapFaceCommands()
         {
-            for (int i = 0; i < _faces.Length; ++i)
-                _faces[i] = new CommandBuffer { name = "Dynamic lights face " + i };
+            for (int i = 0; i < _miniatures.Length; ++i)
+                _miniatures[i] = new CommandBuffer { name = "Dynamic lights miniature face " + i };
         }
 
-        public void Clear()
+        public static void AddMesh(CommandBuffer[] faces, MaterialPropertyBlock properties, Mesh mesh, int submesh,
+            Material material, int rendererIndex, int offset, int faceStride, ComputeBuffer transforms, GraphicsBuffer args)
         {
-            foreach (var face in _faces) face.Clear();
-        }
-
-        public void AddMesh(Mesh mesh, int submesh, Material material, int rendererIndex, int offset,
-            int faceStride, ComputeBuffer transforms, GraphicsBuffer args)
-        {
-            _properties.SetBuffer(MasterTransforms, transforms);
+            properties.SetBuffer(MasterTransforms, transforms);
             for (int face = 0; face < 6; ++face)
             {
-                _properties.SetInt(MeshOffset, offset + face * faceStride);
-                _faces[face].DrawMeshInstancedIndirect(mesh, submesh, material, 0, args,
-                    (rendererIndex * 6 + face) * GraphicsBuffer.IndirectDrawIndexedArgs.size, _properties);
+                properties.SetInt(MeshOffset, offset + face * faceStride);
+                faces[face].DrawMeshInstancedIndirect(mesh, submesh, material, 0, args,
+                    (rendererIndex * 6 + face) * GraphicsBuffer.IndirectDrawIndexedArgs.size, properties);
             }
         }
 
         public void Render(Camera camera, Vector3 eye, float range, RenderTexture target, Mesh floor,
-            Material floorMaterial, int faceMask, bool hasGeometry, MiniatureCasters minis,
+            Material floorMaterial, int faceMask, CommandBuffer[] boardFaces, MiniatureCasters minis,
             LightEntry light, Material miniatureMaterial)
         {
             _floor.Clear();
@@ -67,11 +60,11 @@ namespace TSDynamicLights.Rendering
                     new Vector3(range * 4f, 1f, range * 4f)), floorMaterial, 0, 0);
             }
 
-            RecordMiniatures(minis, light, eye, miniatureMaterial);
+            RecordMiniatures(minis, light, eye, faceMask, miniatureMaterial);
 
             if (!UsesCamera)
             {
-                RenderFacesDirectly(camera, eye, target, faceMask, true, hasGeometry);
+                RenderFacesDirectly(camera, eye, target, faceMask, true, boardFaces);
                 return;
             }
 
@@ -79,12 +72,12 @@ namespace TSDynamicLights.Rendering
             {
                 if ((faceMask & (1 << face)) == 0) continue;
                 camera.transform.SetPositionAndRotation(eye, Rotations[face]);
-                var pass = hasGeometry ? _faces[face] : null;
+                var pass = boardFaces != null ? boardFaces[face] : null;
                 if (pass != null) camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, pass);
                 try
                 {
                     camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor);
-                    camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _miniatures);
+                    camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _miniatures[face]);
                     try
                     {
                         if (!camera.RenderToCubemap(target, 1 << face))
@@ -92,7 +85,7 @@ namespace TSDynamicLights.Rendering
                     }
                     finally
                     {
-                        camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _miniatures);
+                        camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _miniatures[face]);
                         camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor);
                     }
                 }
@@ -101,24 +94,52 @@ namespace TSDynamicLights.Rendering
         }
 
         public void RefreshMiniatures(Camera camera, RenderTexture target, LightEntry light, Vector3 eye,
-            MiniatureCasters minis, Material material)
+            int faceMask, MiniatureCasters minis, Material material)
         {
-            RecordMiniatures(minis, light, eye, material);
-            RenderFacesDirectly(camera, eye, target, LightVolume.ShadowFaces(light), false, false);
+            if (faceMask == 0) return;
+            RecordMiniatures(minis, light, eye, faceMask, material);
+            RenderFacesDirectly(camera, eye, target, faceMask, false, null);
         }
 
-        private void RecordMiniatures(MiniatureCasters minis, LightEntry light, Vector3 eye, Material material)
+        private void RecordMiniatures(MiniatureCasters minis, LightEntry light, Vector3 eye, int faceMask, Material material)
         {
-            _miniatures.Clear();
-            if (material == null) return;
-            _miniatures.DrawProcedural(Matrix4x4.identity, material, 1, MeshTopology.Triangles, 3);
-            minis?.Record(_miniatures, light, eye, material);
+            for (int face = 0; face < _miniatures.Length; ++face)
+            {
+                if ((faceMask & (1 << face)) == 0) continue;
+                var commands = _miniatures[face];
+                commands.Clear();
+                // Clear the old silhouette even when the new face contains no meshes.
+                if (material != null)
+                    commands.DrawProcedural(Matrix4x4.identity, material, 1, MeshTopology.Triangles, 3);
+            }
+            if (material != null) minis?.Record(_miniatures, light, eye, faceMask, material);
         }
 
-        // Match the built-in cubemap camera's exact face basis. Approximating the 90-degree
-        // rotations with quaternions can shift depth comparisons along overlapping triangles.
+        internal static int IntersectingFaces(Bounds bounds, Vector3 eye, int faceMask)
+        {
+            const float seamPadding = 0.002f;
+            Vector3 center = bounds.center - eye;
+            Vector3 extents = bounds.extents;
+            Vector3 nearest = new Vector3(
+                Mathf.Max(0f, Mathf.Abs(center.x) - extents.x),
+                Mathf.Max(0f, Mathf.Abs(center.y) - extents.y),
+                Mathf.Max(0f, Mathf.Abs(center.z) - extents.z));
+
+            float x = Mathf.Max(nearest.y, nearest.z) - extents.x - seamPadding;
+            float y = Mathf.Max(nearest.x, nearest.z) - extents.y - seamPadding;
+            float z = Mathf.Max(nearest.x, nearest.y) - extents.z - seamPadding;
+            int intersecting = 0;
+            if (center.x >= x) intersecting |= 1 << 0;
+            if (-center.x >= x) intersecting |= 1 << 1;
+            if (center.y >= y) intersecting |= 1 << 2;
+            if (-center.y >= y) intersecting |= 1 << 3;
+            if (center.z >= z) intersecting |= 1 << 4;
+            if (-center.z >= z) intersecting |= 1 << 5;
+            return intersecting & faceMask;
+        }
+
         private void RenderFacesDirectly(Camera camera, Vector3 eye, RenderTexture target, int faceMask,
-            bool renderBoard, bool hasGeometry)
+            bool renderBoard, CommandBuffer[] boardFaces)
         {
             var projection = Matrix4x4.Perspective(90f, 1f, camera.nearClipPlane, camera.farClipPlane);
             var previousTarget = RenderTexture.active;
@@ -143,10 +164,10 @@ namespace TSDynamicLights.Rendering
                     GL.LoadProjectionMatrix(projection);
                     if (renderBoard)
                     {
-                        if (hasGeometry) Graphics.ExecuteCommandBuffer(_faces[face]);
+                        if (boardFaces != null) Graphics.ExecuteCommandBuffer(boardFaces[face]);
                         Graphics.ExecuteCommandBuffer(_floor);
                     }
-                    Graphics.ExecuteCommandBuffer(_miniatures);
+                    Graphics.ExecuteCommandBuffer(_miniatures[face]);
                 }
             }
             finally
@@ -163,9 +184,8 @@ namespace TSDynamicLights.Rendering
 
         public void Dispose()
         {
-            foreach (var face in _faces) face.Release();
             _floor.Release();
-            _miniatures.Release();
+            foreach (var buffer in _miniatures) buffer.Release();
         }
     }
 }

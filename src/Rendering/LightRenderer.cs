@@ -43,6 +43,7 @@ namespace TSDynamicLights.Rendering
         private readonly Plane[] _planes = new Plane[6];
         private readonly List<VisibleLight> _visible = new List<VisibleLight>();
         private readonly List<LightEntry> _selectedShadows = new List<LightEntry>();
+        private readonly List<MiniatureCasters.LightCoverage> _receiverLights = new List<MiniatureCasters.LightCoverage>();
         private readonly MaterialPropertyBlock _properties = new MaterialPropertyBlock();
         private readonly CommandBuffer _commands = new CommandBuffer { name = "TSDynamicLights deferred lighting" };
         private readonly Material _material;
@@ -51,6 +52,7 @@ namespace TSDynamicLights.Rendering
         private Camera _attached;
         private IReadOnlyList<LightEntry> _lights;
         private ShadowCache _shadows;
+        private bool _hasSelectionSample;
         public int Visible => _visible.Count;
         public int Shadowed { get; private set; }
 
@@ -64,13 +66,14 @@ namespace TSDynamicLights.Rendering
 
         public void Render(Camera camera, IReadOnlyList<LightEntry> lights, ShadowCache shadows)
         {
-            if (_attached != camera || !ReferenceEquals(_lights, lights)) _selectedShadows.Clear();
+            bool listChanged = _attached != camera || !ReferenceEquals(_lights, lights);
             _lights = lights;
             _shadows = shadows;
             if (camera == null || camera.actualRenderingPath != RenderingPath.DeferredShading || lights == null || lights.Count == 0)
             {
                 _visible.Clear();
                 _selectedShadows.Clear();
+                _hasSelectionSample = false;
                 Shadowed = 0;
                 shadows.Update(_selectedShadows, _material);
                 Attach(null);
@@ -78,14 +81,34 @@ namespace TSDynamicLights.Rendering
             }
 
             // Execute shadow captures outside the main camera's rendering callback.
-            // Selections come from its last render and retain their cached maps.
+            // Seed selection immediately on first frame or snapshot replacement so players
+            // never experience a 1-frame shadowless flash when receiving updates.
             Vector3 cameraPosition = camera.transform.position;
-            for (int i = _selectedShadows.Count - 1; i >= 0; --i)
+            if (listChanged || !_hasSelectionSample)
             {
-                LightEntry light = _selectedShadows[i];
-                float limit = _shadowDistance + light.Range;
-                if ((cameraPosition - light.Position).sqrMagnitude >= limit * limit)
-                    _selectedShadows.RemoveAt(i);
+                _selectedShadows.Clear();
+                GeometryUtility.CalculateFrustumPlanes(camera, _planes);
+                foreach (var light in lights)
+                {
+                    if (light.Shadows == ShadowMode.Off) continue;
+                    if (!LightVolume.TryVisibleBounds(light, cameraPosition, _planes, _lightDistance, out Bounds bounds, out float distance))
+                        continue;
+                    if (LightVolume.LodWeight(distance, _shadowDistance, 8f) <= 0f) continue;
+                    if (!LightVolume.TryViewportBounds(camera, bounds, out _)) continue;
+                    _selectedShadows.Add(light);
+                }
+                _hasSelectionSample = true;
+            }
+            else
+            {
+                for (int i = _selectedShadows.Count - 1; i >= 0; --i)
+                {
+                    LightEntry light = _selectedShadows[i];
+                    float limit = _shadowDistance + light.Range;
+                    if (!light.Enabled || light.Shadows == ShadowMode.Off ||
+                        (cameraPosition - light.Position).sqrMagnitude >= limit * limit)
+                        _selectedShadows.RemoveAt(i);
+                }
             }
             shadows.Update(_selectedShadows, _material);
             Attach(camera);
@@ -97,38 +120,36 @@ namespace TSDynamicLights.Rendering
             _commands.Clear();
             _visible.Clear();
             _selectedShadows.Clear();
+            _receiverLights.Clear();
+            _hasSelectionSample = true;
             Shadowed = 0;
 
             GeometryUtility.CalculateFrustumPlanes(camera, _planes);
             Vector3 cameraPosition = camera.transform.position;
             foreach (var light in _lights)
             {
-                if (!light.Enabled || light.Intensity <= 0f || light.Color.maxColorComponent <= 0f) continue;
-                float distanceSq = (cameraPosition - light.Position).sqrMagnitude;
-                float motion = light.IsTorch ? TorchFlicker.MotionRadius : 0f;
-                float limit = _lightDistance + light.Range;
-                if (distanceSq >= limit * limit) continue;
-
-                Bounds bounds = LightVolume.Bounds(light);
-                if (motion > 0f) bounds.Expand(2f * motion);
-                if (!GeometryUtility.TestPlanesAABB(_planes, bounds) ||
+                if (!LightVolume.TryVisibleBounds(light, cameraPosition, _planes, _lightDistance,
+                        out Bounds bounds, out float distance) ||
                     !LightVolume.TryViewportBounds(camera, bounds, out Vector4 rect))
                     continue;
 
-                float distance = Mathf.Max(0f, Mathf.Sqrt(distanceSq) - light.Range);
-                float lightWeight = Mathf.Clamp01((_lightDistance - distance) / Mathf.Min(12f, _lightDistance * 0.15f));
+                float lightWeight = LightVolume.LodWeight(distance, _lightDistance, 12f);
                 float shadowWeight = light.Shadows == ShadowMode.Off ? 0f
-                    : Mathf.Clamp01((_shadowDistance - distance) / Mathf.Min(8f, _shadowDistance * 0.15f));
+                    : LightVolume.LodWeight(distance, _shadowDistance, 8f);
                 Vector3 shadowOrigin = default;
                 var map = shadowWeight > 0f ? _shadows.Map(light, out shadowOrigin) : null;
-                if (map != null) Shadowed++;
+                if (map != null)
+                {
+                    Shadowed++;
+                    _receiverLights.Add(new MiniatureCasters.LightCoverage(light));
+                }
                 _visible.Add(new VisibleLight(light, rect, lightWeight, shadowWeight, map, shadowOrigin));
                 if (shadowWeight > 0f) _selectedShadows.Add(light);
             }
 
             if (_visible.Count == 0) return;
 
-            bool mask = Shadowed != 0 && _shadows.Miniatures.Any;
+            bool mask = _shadows.Miniatures.CollectReceivers(_planes, _receiverLights);
             _commands.SetGlobalFloat(ReceiverMaskActiveId, mask ? 1f : 0f);
             if (mask)
             {
@@ -137,7 +158,7 @@ namespace TSDynamicLights.Rendering
                 _commands.SetRenderTarget(ReceiverMaskId);
                 _commands.ClearRenderTarget(false, true, Color.clear);
                 _commands.SetGlobalVector(ReceiverSizeId, new Vector4(1f / width, 1f / height, 0f, 0f));
-                _shadows.Miniatures.RecordReceivers(_commands, _planes, _material);
+                _shadows.Miniatures.RecordReceivers(_commands, _material);
             }
             _commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             // Keep the projection in GPU depth space, including reversed Z.

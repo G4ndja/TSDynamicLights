@@ -8,10 +8,10 @@ namespace TSDynamicLights
 
         protected override void Begin() { }
         protected override void End() => Editor?.OnToolEnded();
-        public override bool HandleCameraMovement() => Editor?.DraggingGizmo != true;
+        public override bool HandleCameraMovement() => Editor?.DraggingGizmo != true && Editor?.MouseOverWindow != true;
         public override bool IgnoreCameraZoom() => Editor?.MouseOverWindow == true || Editor?.DraggingGizmo == true;
         public override bool ReceiveEventsOnUIHover() => Editor?.DraggingGizmo == true;
-        public override bool ShouldRightClickGoBack() => true;
+        public override bool ShouldRightClickGoBack() => Editor?.CanRightClickCancel == true;
         public override bool IsSuppressingEscape() => true;
         public override void Back() => Editor?.Back();
         public override void OnCameraClick(CameraController.CameraClickEvent click)

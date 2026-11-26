@@ -58,13 +58,14 @@ namespace TSDynamicLights.Net
             finally
             {
                 _channel = null;
-                _session.SetRoom(Guid.Empty, 0, 0);
+                _session.SetRoom(Guid.Empty, 0, false, null);
             }
         }
 
         private sealed class RoomChannel : IDisposable
         {
             private readonly Queue<(int sender, byte[] data)> _inbox = new Queue<(int, byte[])>();
+            private readonly HashSet<int> _gmActors = new HashSet<int>();
             private readonly LightSyncSession _session;
             private readonly Func<int, byte[], bool> _send;
             private Guid _board;
@@ -103,15 +104,16 @@ namespace TSDynamicLights.Net
                     _localActor = localActor;
                     _localGm = gm;
                     _nextRosterCheck = now + 0.5f;
-                    int authority = gm ? localActor : 0;
+                    _gmActors.Clear();
+                    if (gm && localActor > 0) _gmActors.Add(localActor);
                     foreach (var player in PhotonNetwork.otherPlayers)
                     {
-                        if (player == null || player.IsInactive || (authority != 0 && player.ID >= authority)) continue;
+                        if (player == null || player.IsInactive || player.ID <= 0) continue;
                         if (BoardSessionManager.PhotonIdToClientGuid.TryGetValue(player.ID, out var client) &&
                             BoardSessionManager.ClientsModes.TryGetValue(client, out var mode) && mode == ClientMode.GameMaster)
-                            authority = player.ID;
+                            _gmActors.Add(player.ID);
                     }
-                    _session.SetRoom(board, localActor, authority);
+                    _session.SetRoom(board, localActor, gm, _gmActors);
                 }
                 long nowMs = (long)(now * 1000.0);
                 if (incoming)

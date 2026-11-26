@@ -41,11 +41,14 @@ namespace TSDynamicLights
         private readonly ManualLogSource _log;
         private string _path;
         private bool _dirty;
+        private bool _loadFailed;
         private float _saveAt;
         private Document _document = new Document();
 
         public IReadOnlyList<LightEntry> Lights => _document.Lights;
         public bool Ready => _path != null;
+        public bool CanEdit => _path != null && !_loadFailed;
+        public bool HasSavedFile { get; private set; }
         public string Error { get; private set; }
         public ulong Revision { get; private set; }
 
@@ -60,11 +63,16 @@ namespace TSDynamicLights
             string path = id == Guid.Empty ? null : Path.Combine(_directory, id.ToString("N") + ".json");
             if (path == _path) return true;
             if ((_dirty && Error != null && Time.unscaledTime < _saveAt) || !Flush()) return false;
+
             _path = path;
             _document = new Document();
+            _dirty = false;
+            _loadFailed = false;
+            HasSavedFile = false;
             Error = null;
-            if (!File.Exists(path)) return true;
+            if (path == null || !File.Exists(path)) return true;
 
+            HasSavedFile = true;
             try
             {
                 var document = JsonConvert.DeserializeObject<Document>(File.ReadAllText(path), Serializer);
@@ -75,15 +83,18 @@ namespace TSDynamicLights
             }
             catch (Exception ex) when (ex is IOException || ex is JsonException || ex is UnauthorizedAccessException)
             {
-                Error = "Не удалось прочитать светильники этой доски.";
+                // Keep _path bound in read-only error state so we neither re-log every frame
+                // nor risk overwriting the unreadable/corrupted file on disk.
+                _loadFailed = true;
+                Error = "Не удалось прочитать светильники этой доски (файл защищён от перезаписи).";
                 _log.LogWarning($"Lights: {path}: {ex.Message}");
-                return false;
+                return true;
             }
         }
 
         public LightEntry Add(LightKind kind, Vector3 anchor)
         {
-            if (!Ready || Error != null) return null;
+            if (!CanEdit) return null;
             var light = new LightEntry
             {
                 Kind = kind,
@@ -100,11 +111,13 @@ namespace TSDynamicLights
 
         public void Remove(LightEntry light)
         {
+            if (!CanEdit) return;
             if (_document.Lights.Remove(light)) Changed();
         }
 
         public void Changed()
         {
+            if (!CanEdit) return;
             ++Revision;
             _dirty = true;
             _saveAt = Time.unscaledTime + 0.45f;
@@ -120,9 +133,14 @@ namespace TSDynamicLights
             return lights;
         }
 
-        internal void Adopt(List<LightEntry> lights)
+        internal void Adopt(IReadOnlyList<LightEntry> lights)
         {
-            _document = new Document { Lights = lights };
+            if (!CanEdit || lights == null) return;
+            var cloned = new List<LightEntry>(lights.Count);
+            foreach (var light in lights)
+                if (light != null) cloned.Add(light.Clone());
+            Normalize(cloned);
+            _document = new Document { Lights = cloned };
             Changed();
         }
 
@@ -144,7 +162,7 @@ namespace TSDynamicLights
 
         public bool Flush()
         {
-            if (!_dirty || _path == null) return true;
+            if (!_dirty || _path == null || _loadFailed) return true;
             try
             {
                 Directory.CreateDirectory(_directory);
@@ -153,6 +171,7 @@ namespace TSDynamicLights
                 if (File.Exists(_path)) File.Replace(temporary, _path, null);
                 else File.Move(temporary, _path);
                 _dirty = false;
+                HasSavedFile = true;
                 Error = null;
                 return true;
             }

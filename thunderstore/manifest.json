@@ -1,8 +1,8 @@
 {
   "name": "TSDynamicLights",
-  "version_number": "0.1.11",
+  "version_number": "0.2.2",
   "website_url": "",
-  "description": "Точечные источники света и прожекторы для TaleSpire. Редактор светильников, карты теней и мягкие тени PCSS.",
+  "description": "Точечные источники света и прожекторы для TaleSpire. Сглаженные карты теней PCSS, обновление факелов 30/60 Гц и откалиброванный нативный рендер.",
   "dependencies": [
     "bbepisTaleSpire-BepInExPack-5.4.22"
   ]

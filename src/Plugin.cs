@@ -12,16 +12,23 @@ using TMPro;
 namespace TSDynamicLights
 {
     [BepInPlugin(PluginGuid, PluginName, Version)]
+    [DefaultExecutionOrder(1000)]
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
         public const string PluginName = "TSDynamicLights";
-        public const string Version = "0.1.11";
+        public const string Version = "0.2.2";
         private ConfigEntry<KeyCode> _menuKey;
         private ConfigEntry<int> _shadowRefreshRate;
+        private ConfigEntry<int> _shadowResolution;
+        private ConfigEntry<LightingBackend> _lightingBackend;
+        private LightingBackend? _activeBackend;
+        private float _shadowDistance;
+        private float _lightDistance;
         private BoardLightStore _store;
         private LightEditor _editor;
         private LightRenderer _renderer;
+        private NativeLightRenderer _nativeRenderer;
         private ShadowCache _shadows;
         private LightSyncSession _lightSession;
         private LightPhotonSync _lightSync;
@@ -33,23 +40,43 @@ namespace TSDynamicLights
         private void Awake()
         {
             _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.Delete, "Открыть окно источников света.");
-            _deleteBinding = new MenuDeleteBinding(_menuKey, Logger);
-            var resolution = Config.Bind("Тени", "Resolution", 512, new ConfigDescription(
-                "Разрешение грани карты теней.", new AcceptableValueList<int>(256, 512, 1024)));
+            _lightingBackend = Config.Bind("Рендер", "LightingBackend", LightingBackend.Custom,
+                "Локальный метод рендера освещения. Custom — карты мода и PCSS, Native — свет и тени TaleSpire.");
+            if (_lightingBackend.Value is not (LightingBackend.Custom or LightingBackend.Native))
+                _lightingBackend.Value = LightingBackend.Custom;
+            _shadowResolution = Config.Bind("Тени", "Resolution", 512, new ConfigDescription(
+                "Разрешение грани карты теней мода.", new AcceptableValueList<int>(256, 512, 1024, 2048)));
             _shadowRefreshRate = Config.Bind("Тени", "ShadowRefreshRate", 30, new ConfigDescription(
-                "Локальная частота обновления движущихся теней.", new AcceptableValueList<int>(30, 60)));
-            var shadowDistance = Config.Bind("DistanceLOD", "ShadowDistance", 64f, new ConfigDescription(
+                "Локальная частота обновления карт теней факелов и миниатюр.", new AcceptableValueList<int>(30, 60)));
+            _shadowDistance = Config.Bind("DistanceLOD", "ShadowDistance", 64f, new ConfigDescription(
                 "Расстояние от камеры до границы радиуса источника, после которого тени отключаются.",
-                new AcceptableValueRange<float>(4f, 256f)));
-            var lightDistance = Config.Bind("DistanceLOD", "LightDistance", 120f, new ConfigDescription(
+                new AcceptableValueRange<float>(4f, 256f))).Value;
+            _lightDistance = Config.Bind("DistanceLOD", "LightDistance", 120f, new ConfigDescription(
                 "Расстояние от камеры до границы радиуса источника, после которого свет отключается.",
-                new AcceptableValueRange<float>(8f, 512f)));
+                new AcceptableValueRange<float>(8f, 512f))).Value;
             _store = new BoardLightStore(Path.Combine(Paths.ConfigPath, "TSDynamicLights", "boards"), Logger);
             _lightSession = new LightSyncSession(_store, Logger);
             _lightSync = new LightPhotonSync(_lightSession, Logger);
-            _editor = new LightEditor(_store, _shadowRefreshRate, Logger);
-            _shadows = new ShadowCache(resolution.Value, Logger);
+            _editor = new LightEditor(_store, _lightingBackend, _shadowRefreshRate, _shadowResolution, Logger);
+            _deleteBinding = new MenuDeleteBinding(_menuKey, () => _editor?.SuppressEscape == true, Logger);
+            _nativeRenderer = new NativeLightRenderer(_shadowDistance, _lightDistance);
             _loginBadge = new LoginModBadge(PluginName, Version, Logger);
+            SetLightingBackend(_lightingBackend.Value);
+            Logger.LogInfo($"{PluginName} {Version} initialized. Open with {_menuKey.Value}.");
+        }
+
+        private void SetLightingBackend(LightingBackend backend)
+        {
+            if (_activeBackend == backend) return;
+            _activeBackend = backend;
+            Logger.LogInfo($"Lighting backend: {backend}");
+            if (backend == LightingBackend.Native)
+            {
+                ReleaseCustomRenderer();
+                return;
+            }
+
+            _nativeRenderer.Clear();
             try
             {
                 using var stream = GetType().Assembly.GetManifestResourceStream("TSDynamicLights.assets.bundles.tsdynamiclights_shaders.bundle");
@@ -57,17 +84,29 @@ namespace TSDynamicLights
                 _bundle = AssetBundle.LoadFromStream(stream);
                 var shader = _bundle?.LoadAsset<Shader>("Assets/Shaders/DynamicLights.shader");
                 if (shader == null || !shader.isSupported) throw new InvalidDataException("Deferred lighting shader unavailable.");
-                _renderer = new LightRenderer(shader, shadowDistance.Value, lightDistance.Value);
-                Logger.LogInfo($"TSDynamicLights {Version} initialized. Open with {_menuKey.Value}.");
+                _renderer = new LightRenderer(shader, _shadowDistance, _lightDistance);
+                _shadows = new ShadowCache(_shadowResolution.Value, Logger);
             }
             catch (Exception ex)
             {
-                Logger.LogError($"Dynamic Lights initialization: {ex.Message}");
+                ReleaseCustomRenderer();
+                Logger.LogError($"Custom lighting renderer initialization: {ex.Message}");
             }
+        }
+
+        private void ReleaseCustomRenderer()
+        {
+            _renderer?.Dispose();
+            _renderer = null;
+            _shadows?.Dispose();
+            _shadows = null;
+            if (_bundle != null) _bundle.Unload(true);
+            _bundle = null;
         }
 
         private void LateUpdate()
         {
+            if (_store == null) return;
             if (!_editor.DraggingGizmo) _store.Tick();
             bool ready = BoardSessionManager.InBoard && BoardSessionManager.CurrentBoardInfo.IsValid &&
                 BoardSessionManager.BoardPresentation != null && CameraController.HasInstance;
@@ -76,14 +115,15 @@ namespace TSDynamicLights
             if (_boardId != current)
             {
                 _editor.OnBoardChanged();
-                _shadows.UseBoard(null);
+                _shadows?.UseBoard(null);
+                _nativeRenderer.Clear();
                 if (_store.SwitchBoard(current)) _boardId = current;
                 else boardAvailable = false;
             }
 
             Camera camera = ready && boardAvailable ? CameraController.GetCamera() : null;
             _lightSync.Tick(camera != null ? current : Guid.Empty, Time.unscaledTime, _editor.DraggingGizmo);
-            bool canEdit = camera != null && LocalClient.HasInstance && LocalClient.IsInGmMode && !_lightSession.Following;
+            bool canEdit = camera != null && _store.CanEdit && LocalClient.HasInstance && LocalClient.IsInGmMode && !_lightSession.Following;
             _editor.SetEditingAccess(canEdit, _lightSession.Remote?.Count);
             KeyCode menuKey = _menuKey.Value;
             if (Input.GetKeyDown(menuKey) && !IsTextInputFocused() &&
@@ -91,10 +131,19 @@ namespace TSDynamicLights
                 _editor.Toggle(camera != null);
 
             _editor.SetBoardAvailable(camera != null);
-            _shadows.UseBoard(camera != null ? BoardSessionManager.BoardPresentation : null);
-            _shadows.SetRefreshRate(_shadowRefreshRate.Value);
-            _renderer?.Render(camera, canEdit ? _store.Lights : _lightSession.Remote, _shadows);
-            _editor.RendererStatus(camera, _renderer, _shadows);
+            var lights = canEdit ? _store.Lights : _lightSession.Remote;
+            var backend = _lightingBackend.Value;
+            SetLightingBackend(backend);
+            if (backend == LightingBackend.Native)
+                _nativeRenderer.Render(camera, lights);
+            else if (_renderer != null)
+            {
+                _shadows.UseBoard(camera != null ? BoardSessionManager.BoardPresentation : null);
+                _shadows.SetResolution(_shadowResolution.Value);
+                _shadows.SetRefreshRate(_shadowRefreshRate.Value);
+                _renderer.Render(camera, lights, _shadows);
+            }
+            _editor.RendererStatus(camera, _renderer, _shadows, _nativeRenderer);
         }
 
         private static bool IsTextInputFocused()
@@ -111,6 +160,13 @@ namespace TSDynamicLights
             if (!focus) _editor?.OnFocusLost();
         }
 
+        private void OnDisable()
+        {
+            _nativeRenderer?.Clear();
+            ReleaseCustomRenderer();
+            _activeBackend = null;
+        }
+
         private void OnDestroy()
         {
             _editor?.Dispose();
@@ -118,9 +174,6 @@ namespace TSDynamicLights
             _loginBadge?.Dispose();
             _lightSync?.Dispose();
             _store?.Flush();
-            _renderer?.Dispose();
-            _shadows?.Dispose();
-            if (_bundle != null) _bundle.Unload(true);
         }
     }
 }

@@ -16,15 +16,18 @@ namespace TSDynamicLights
         private static readonly MethodInfo SwitchTool = typeof(BoardToolManager).GetMethod("SwitchToTool",
             BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(BoardTool), typeof(BoardToolManager.Type) }, null);
         private readonly BoardLightStore _store;
+        private readonly ConfigEntry<LightingBackend> _lightingBackend;
         private readonly ConfigEntry<int> _shadowRefreshRate;
+        private readonly ConfigEntry<int> _shadowResolution;
         private readonly ManualLogSource _log;
         private readonly LightTransformGizmo _gizmo = new LightTransformGizmo();
         private readonly int _windowId = "TSDynamicLights.Editor".GetHashCode();
-        private Rect _window = new Rect(24, 85, 402, 634);
+        private Rect _window = new Rect(24, 85, 408, 634);
         private Vector2 _listScroll, _editorScroll;
         private bool _open, _ready, _confirmRemove, _gizmoConsumedClick;
         private bool _canEdit;
         private bool _editingText;
+        private int _escapedFrame = -1;
         private int? _receivedLights;
         private ActionMode _mode;
         private LightEntry _selected;
@@ -32,6 +35,7 @@ namespace TSDynamicLights
         private string _notice;
         private Camera _camera;
         private LightRenderer _renderer;
+        private NativeLightRenderer _nativeRenderer;
         private ShadowCache _shadows;
         private GameObject _toolObject;
         private LightPlacementTool _tool;
@@ -41,10 +45,13 @@ namespace TSDynamicLights
         private Texture2D _panel, _card, _accent, _hover;
         private GUIStyle _windowStyle, _cardStyle;
 
-        public LightEditor(BoardLightStore store, ConfigEntry<int> shadowRefreshRate, ManualLogSource log)
+        public LightEditor(BoardLightStore store, ConfigEntry<LightingBackend> lightingBackend,
+            ConfigEntry<int> shadowRefreshRate, ConfigEntry<int> shadowResolution, ManualLogSource log)
         {
             _store = store;
+            _lightingBackend = lightingBackend;
             _shadowRefreshRate = shadowRefreshRate;
+            _shadowResolution = shadowResolution;
             _log = log;
         }
 
@@ -59,6 +66,8 @@ namespace TSDynamicLights
 
         public bool DraggingGizmo => _gizmo.Dragging;
         public bool EditingText => _open && _canEdit && _selected != null && _editingText;
+        public bool SuppressEscape => _open || _escapedFrame == Time.frameCount;
+        public bool CanRightClickCancel => _open && !MouseOverWindow && (DraggingGizmo || _mode != ActionMode.None);
 
         public void SetEditingAccess(bool canEdit, int? receivedLights)
         {
@@ -90,7 +99,11 @@ namespace TSDynamicLights
             if (!ready) FinishGizmo();
             if (!_ready && ready && _open) ClaimTool();
             _ready = ready;
-            if (_open && ready && Input.GetKeyDown(KeyCode.Escape)) Back();
+            if (_open && Input.GetKeyDown(KeyCode.Escape))
+            {
+                _escapedFrame = Time.frameCount;
+                Back();
+            }
         }
 
         public void OnBoardChanged()
@@ -120,6 +133,7 @@ namespace TSDynamicLights
         internal void OnToolEnded()
         {
             FinishGizmo();
+            _previousTool = null;
             _mode = ActionMode.None;
             _open = false;
         }
@@ -177,7 +191,7 @@ namespace TSDynamicLights
 
         private void Begin(ActionMode mode)
         {
-            if (!_ready || !_store.Ready) return;
+            if (!_ready || !_store.CanEdit) return;
             if (!ClaimTool())
             {
                 _notice = "Закрой игровое меню и повтори действие.";
@@ -256,29 +270,38 @@ namespace TSDynamicLights
             if (_gizmo.End(cancel)) _store.Changed();
         }
 
-        public void RendererStatus(Camera camera, LightRenderer renderer, ShadowCache shadows)
+        public void RendererStatus(Camera camera, LightRenderer renderer, ShadowCache shadows, NativeLightRenderer nativeRenderer)
         {
             _camera = camera;
             _renderer = renderer;
             _shadows = shadows;
+            _nativeRenderer = nativeRenderer;
         }
 
         private void DrawRendererStatus()
         {
+            bool native = _lightingBackend.Value == LightingBackend.Native;
             if (_camera == null)
                 GUILayout.Label("Открой доску, чтобы настроить свет.", _muted);
-            else if (_camera.actualRenderingPath != RenderingPath.DeferredShading)
+            else if (!native && _camera.actualRenderingPath != RenderingPath.DeferredShading)
                 GUILayout.Label("Свету нужен отложенный рендер доски (Deferred).", _muted);
-            else if (_renderer == null)
+            else if (!native && _renderer == null)
                 GUILayout.Label("Шейдер освещения недоступен.", _muted);
             else
             {
+                int shadowed = native ? _nativeRenderer.Shadowed : _renderer.Shadowed;
+                int visible = native ? _nativeRenderer.Visible : _renderer.Visible;
+                string status = $"Всего источников в кадре — {visible}";
+                if (native && QualitySettings.shadows == ShadowQuality.Disable)
+                    status = "Тени отключены в настройках TaleSpire.";
+                else if (!native && !_shadows.Available)
+                    status = "Карты теней недоступны";
+
                 GUILayout.BeginHorizontal(_cardStyle);
-                GUILayout.Label(_renderer.Shadowed.ToString(), _shadowCount);
+                GUILayout.Label(shadowed.ToString(), _shadowCount);
                 GUILayout.BeginVertical();
-                GUILayout.Label("Источников с тенями в кадре", _body);
-                GUILayout.Label(_shadows.Available ? $"Всего источников в кадре — {_renderer.Visible}"
-                    : "Карты теней недоступны", _muted);
+                GUILayout.Label(native ? "Источников с включёнными тенями Unity" : "Источников с тенями в кадре", _body);
+                GUILayout.Label(status, _muted);
                 GUILayout.EndVertical();
                 GUILayout.EndHorizontal();
             }
@@ -288,7 +311,8 @@ namespace TSDynamicLights
         {
             if (!_open) return;
             SetupStyles();
-            _window.height = _ready && _canEdit ? Mathf.Clamp(Screen.height - 100, 390, 680) : 202f;
+            _window.height = _ready && _canEdit ? Mathf.Clamp(Screen.height - 100, 430, 680) :
+                (_lightingBackend.Value == LightingBackend.Custom ? 286f : 250f);
             _window.x = Mathf.Clamp(_window.x, 0, Mathf.Max(0, Screen.width - _window.width));
             _window.y = Mathf.Clamp(_window.y, 0, Mathf.Max(0, Screen.height - _window.height));
             if (_ready && _canEdit && Event.current.type == EventType.Repaint)
@@ -315,7 +339,7 @@ namespace TSDynamicLights
             GUILayout.Space(3);
             DrawRendererStatus();
             GUILayout.Space(6);
-            DrawShadowRefreshRate();
+            DrawRenderSettings();
             GUILayout.Space(11);
             if (!_ready)
             {
@@ -325,8 +349,11 @@ namespace TSDynamicLights
 
             if (!_canEdit)
             {
-                GUILayout.Label(_receivedLights.HasValue ? $"Источников от мастера — {_receivedLights.Value}"
-                    : "Ожидание освещения от мастера.", _body);
+                if (_store.Error != null)
+                    GUILayout.Label(_store.Error, _body);
+                else
+                    GUILayout.Label(_receivedLights.HasValue ? $"Источников от мастера — {_receivedLights.Value}"
+                        : "Ожидание освещения от мастера.", _body);
                 GUI.DragWindow(new Rect(0, 0, _window.width - 42, 38));
                 return;
             }
@@ -337,9 +364,9 @@ namespace TSDynamicLights
             GUILayout.EndHorizontal();
             string hint = _mode switch
             {
-                ActionMode.Point or ActionMode.Spot => "ЛКМ по поверхности, чтобы поставить свет. Esc — отмена.",
-                ActionMode.Move => "ЛКМ по новой точке установки. Esc — отмена.",
-                ActionMode.Aim => "ЛКМ по цели прожектора. Esc — выйти из наведения.",
+                ActionMode.Point or ActionMode.Spot => "ЛКМ по поверхности, чтобы поставить свет. ПКМ / Esc — отмена.",
+                ActionMode.Move => "ЛКМ по новой точке установки. ПКМ / Esc — отмена.",
+                ActionMode.Aim => "ЛКМ по цели прожектора. ПКМ / Esc — выйти из наведения.",
                 _ => null
             };
             if (hint != null || _notice != null || _store.Error != null)
@@ -378,21 +405,50 @@ namespace TSDynamicLights
             GUI.DragWindow(new Rect(0, 0, _window.width - 42, 38));
         }
 
-        private void DrawShadowRefreshRate()
+        private void DrawRenderSettings()
         {
-            GUILayout.BeginHorizontal(_cardStyle);
-            GUILayout.Label("Обновление теней", _body);
+            GUILayout.BeginVertical(_cardStyle);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Метод рендера", _body);
             GUILayout.FlexibleSpace();
-            RefreshRateButton(30, "30 Гц");
-            RefreshRateButton(60, "60 Гц");
+            BackendButton(LightingBackend.Custom, "Карта / PCSS");
+            BackendButton(LightingBackend.Native, "Нативный");
             GUILayout.EndHorizontal();
+            GUILayout.Space(4);
+            if (_lightingBackend.Value == LightingBackend.Custom)
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Обновление теней", _body);
+                GUILayout.FlexibleSpace();
+                SettingButton(_shadowRefreshRate, 30, "30 Гц", 58);
+                SettingButton(_shadowRefreshRate, 60, "60 Гц", 58);
+                GUILayout.EndHorizontal();
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Размер карты теней", _body);
+                GUILayout.FlexibleSpace();
+                SettingButton(_shadowResolution, 256, "256", 46);
+                SettingButton(_shadowResolution, 512, "512", 46);
+                SettingButton(_shadowResolution, 1024, "1024", 48);
+                SettingButton(_shadowResolution, 2048, "2048", 48);
+                GUILayout.EndHorizontal();
+            }
+            else
+                GUILayout.Label("Качество теней задаётся настройками TaleSpire.", _muted);
+            GUILayout.EndVertical();
         }
 
-        private void RefreshRateButton(int rate, string label)
+        private void BackendButton(LightingBackend backend, string label)
         {
-            var style = _shadowRefreshRate.Value == rate ? _selectedButton : _button;
-            if (GUILayout.Button(label, style, GUILayout.Width(58)) && _shadowRefreshRate.Value != rate)
-                _shadowRefreshRate.Value = rate;
+            var style = _lightingBackend.Value == backend ? _selectedButton : _button;
+            if (GUILayout.Button(label, style, GUILayout.Width(104)) && _lightingBackend.Value != backend)
+                _lightingBackend.Value = backend;
+        }
+
+        private void SettingButton(ConfigEntry<int> setting, int value, string label, float width)
+        {
+            var style = setting.Value == value ? _selectedButton : _button;
+            if (GUILayout.Button(label, style, GUILayout.Width(width)) && setting.Value != value)
+                setting.Value = value;
         }
 
         private void DrawInspector(LightEntry light)
@@ -405,6 +461,7 @@ namespace TSDynamicLights
             light.Enabled = GUILayout.Toggle(light.Enabled, "Вкл.", GUILayout.Width(58));
             GUILayout.EndHorizontal();
 
+            bool dataChanged = GUI.changed;
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("Найти", _button) && CameraController.HasInstance)
                 CameraController.LookAtTarget(light.Position);
@@ -416,6 +473,8 @@ namespace TSDynamicLights
             GizmoButton(false, "Оси перемещения");
             GizmoButton(true, "Кольца вращения");
             GUILayout.EndHorizontal();
+            GUI.changed = dataChanged;
+
             if (_mode == ActionMode.None)
                 GUILayout.Label(_gizmo.Rotate ? "Перетащи кольцо X, Y или Z на доске." : "Перетащи стрелку X, Y или Z на доске.", _muted);
 
@@ -428,12 +487,16 @@ namespace TSDynamicLights
             {
                 light.Angle = Slider("Угол луча", light.Angle, 12f, 120f, "0°");
                 var dir = light.Direction;
-                float yaw = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
-                float pitch = -Mathf.Asin(Mathf.Clamp(dir.y, -1f, 1f)) * Mathf.Rad2Deg;
+                bool vertical = Mathf.Abs(dir.y) > 0.9995f;
+                Vector3 horizRef = vertical ? Vector3.ProjectOnPlane(light.Rotation * Vector3.up, Vector3.up) : dir;
+                float yaw = horizRef.sqrMagnitude > 0.0001f ? Mathf.Atan2(horizRef.x, horizRef.z) * Mathf.Rad2Deg : 0f;
+                float pitch = Mathf.Clamp(-Mathf.Asin(Mathf.Clamp(dir.y, -1f, 1f)) * Mathf.Rad2Deg, -89.9f, 89.9f);
                 float newYaw = Slider("Поворот", yaw, -180f, 180f, "0°");
-                float newPitch = Slider("Наклон", pitch, -89.9f, 90f, "0°");
-                if (Mathf.Abs(newYaw - yaw) > 0.01f || Mathf.Abs(newPitch - pitch) > 0.11f)
+                float newPitch = Slider("Наклон", pitch, -89.9f, 89.9f, "0°");
+                if (Mathf.Abs(newPitch - pitch) > 0.11f || (!vertical && Mathf.Abs(newYaw - yaw) > 0.01f))
                     light.Aim(Quaternion.Euler(newPitch, newYaw, 0f) * Vector3.forward);
+                else if (vertical && Mathf.Abs(newYaw - yaw) > 0.01f)
+                    light.SetRotation(Quaternion.AngleAxis(newYaw - yaw, Vector3.up) * light.Rotation);
             }
 
             GUILayout.Space(5);
@@ -442,6 +505,7 @@ namespace TSDynamicLights
             light.Color = new Color(Slider("R", color.r, 0f, 1f, "0.00"), Slider("G", color.g, 0f, 1f, "0.00"),
                 Slider("B", color.b, 0f, 1f, "0.00"));
             if (light.Color != color) _hex = ColorUtility.ToHtmlStringRGB(light.Color);
+            dataChanged = GUI.changed;
             GUILayout.BeginHorizontal();
             DrawSwatch(light.Color);
             GUI.SetNextControlName(ColorField);
@@ -450,13 +514,18 @@ namespace TSDynamicLights
             {
                 if (ColorUtility.TryParseHtmlString(_hex.StartsWith("#") ? _hex : "#" + _hex, out Color parsed))
                 {
-                    light.Color = parsed;
+                    if (light.Color != parsed)
+                    {
+                        light.Color = parsed;
+                        dataChanged = true;
+                    }
                     _notice = null;
                 }
                 else
                     _notice = "Цвет должен быть в формате RRGGBB.";
             }
             GUILayout.EndHorizontal();
+            GUI.changed = dataChanged;
 
             GUILayout.Space(5);
             bool castsShadows = light.Shadows != ShadowMode.Off;
@@ -464,14 +533,16 @@ namespace TSDynamicLights
             if (cast != castsShadows) light.SetShadowCasting(cast);
             if (cast)
             {
+                bool native = _lightingBackend.Value == LightingBackend.Native;
                 GUILayout.BeginHorizontal();
-                ShadowButton(light, ShadowMode.Hard, "Карта");
-                ShadowButton(light, ShadowMode.Pcss, "PCSS");
+                ShadowButton(light, ShadowMode.Hard, native ? "Жёсткие" : "Карта");
+                ShadowButton(light, ShadowMode.Pcss, native ? "Мягкие" : "PCSS");
                 GUILayout.EndHorizontal();
-                if (light.Shadows == ShadowMode.Pcss)
+                if (!native && light.Shadows == ShadowMode.Pcss)
                     light.EmitterRadius = Slider("Размер источника", light.EmitterRadius, 0.03f, 0.9f, "0.00");
             }
 
+            dataChanged = GUI.changed;
             GUILayout.Space(8);
             if (_confirmRemove)
             {
@@ -481,6 +552,9 @@ namespace TSDynamicLights
                     _store.Remove(light);
                     Select(null);
                     _mode = ActionMode.None;
+                    GUILayout.EndHorizontal();
+                    GUILayout.EndVertical();
+                    return;
                 }
                 if (GUILayout.Button("Отмена", _button)) _confirmRemove = false;
                 GUILayout.EndHorizontal();
@@ -488,7 +562,7 @@ namespace TSDynamicLights
             else if (GUILayout.Button("Удалить…", _button))
                 _confirmRemove = true;
 
-            if (GUI.changed && _selected == light)
+            if (dataChanged && _selected == light)
                 _store.Changed();
             string focused = GUI.GetNameOfFocusedControl();
             _editingText = focused == NameField || focused == ColorField;
@@ -497,8 +571,13 @@ namespace TSDynamicLights
 
         private void ShadowButton(LightEntry light, ShadowMode mode, string label)
         {
-            if (GUILayout.Button(label, light.Shadows == mode ? _selectedButton : _button))
+            bool changed = GUI.changed;
+            if (GUILayout.Button(label, light.Shadows == mode ? _selectedButton : _button) && light.Shadows != mode)
+            {
                 light.SetShadowMode(mode);
+                changed = true;
+            }
+            GUI.changed = changed;
         }
 
         private void GizmoButton(bool rotate, string label)
@@ -555,7 +634,7 @@ namespace TSDynamicLights
             _hover = Texture(new Color32(43, 56, 74, 255));
             _windowStyle = new GUIStyle(GUI.skin.window) { normal = { background = _panel }, onNormal = { background = _panel },
                 padding = new RectOffset(14, 14, 12, 12) };
-            _header = new GUIStyle(GUI.skin.label) { font = _font, fontSize = 21, fontStyle = FontStyle.Bold };
+            _header = new GUIStyle(GUI.skin.label) { font = _font, fontSize = 20, fontStyle = FontStyle.Bold };
             _shadowCount = new GUIStyle(_header) { fontSize = 27, alignment = TextAnchor.MiddleCenter,
                 normal = { textColor = new Color32(111, 221, 209, 255) }, stretchWidth = false };
             _body = new GUIStyle(GUI.skin.label) { font = _font, wordWrap = true };

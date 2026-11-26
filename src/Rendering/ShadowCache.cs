@@ -13,6 +13,8 @@ namespace TSDynamicLights.Rendering
         private const float IdleSeconds = 5f;
         private const float AllocationRetrySeconds = 5f;
         private const double DefaultRefreshInterval = 1.0 / 30;
+        // Tiny deadband (0.3 mm) only skips paused/identical time while allowing smooth 30/60 Hz motion.
+        private const float TorchCaptureDistanceSquared = 0.0003f * 0.0003f;
 
         private sealed class Slot
         {
@@ -26,11 +28,13 @@ namespace TSDynamicLights.Rendering
             public LightKind Kind;
             public Bounds Influence;
             public bool Dirty;
-            public bool MiniatureDirty;
+            public int CapturedFaces;
+            public int DirtyMiniatureFaces;
             public bool Ready;
             public bool Torch;
             public double LastUsed;
             public int LastCaptureFrame = -1;
+            public int LastBoardCaptureFrame = -1;
             public double NextMiniatureCapture;
             public double NextTorchCapture;
             public double RetryAfter;
@@ -51,17 +55,22 @@ namespace TSDynamicLights.Rendering
                 Influence = LightVolume.Bounds(light, origin);
                 Torch = light.IsTorch;
                 Dirty = false;
-                MiniatureDirty = false;
+                DirtyMiniatureFaces = 0;
                 LastCaptureFrame = Time.frameCount;
                 NextMiniatureCapture = AdvanceDeadline(NextMiniatureCapture, now, refreshInterval);
-                if (boardRefreshed) NextTorchCapture = AdvanceDeadline(NextTorchCapture, now, refreshInterval);
+                if (boardRefreshed)
+                {
+                    CapturedFaces = LightVolume.ShadowFaces(light);
+                    LastBoardCaptureFrame = LastCaptureFrame;
+                    NextTorchCapture = AdvanceDeadline(NextTorchCapture, now, refreshInterval);
+                }
                 Ready = true;
             }
         }
 
         private readonly Dictionary<LightEntry, Slot> _slots = new Dictionary<LightEntry, Slot>();
         private readonly List<LightEntry> _expired = new List<LightEntry>();
-        private readonly int _resolution;
+        private int _resolution;
         private readonly ManualLogSource _log;
         private BoardPresentation _board;
         private BoardOccluderCapture _capture;
@@ -96,8 +105,17 @@ namespace TSDynamicLights.Rendering
             {
                 if (!slot.Ready) continue;
                 slot.NextMiniatureCapture += shift;
-                slot.NextTorchCapture += shift;
+                if (slot.Torch) slot.NextTorchCapture += shift;
             }
+        }
+
+        public void SetResolution(int resolution)
+        {
+            if (_resolution == resolution) return;
+            _resolution = resolution;
+            _failed = false;
+            _nextAllocationWarning = 0;
+            ClearSlots();
         }
 
         public void UseBoard(BoardPresentation board)
@@ -120,10 +138,11 @@ namespace TSDynamicLights.Rendering
 
             double now = Time.unscaledTimeAsDouble;
             Slot next = null;
+            bool refreshBoard = false;
             if (!_failed && selected.Count != 0 && CameraController.HasInstance && ViewPointManager.HasInstance)
             {
-                _minis.Update(_miniatureChanged, (float)now);
-                next = SelectNext(selected, now);
+                _minis.Update(selected, _miniatureChanged, now, _refreshInterval);
+                next = SelectNext(selected, now, true, out refreshBoard);
             }
             ReleaseIdle(now);
             if (next == null || !TryEnsureCube(next, now)) return;
@@ -131,40 +150,58 @@ namespace TSDynamicLights.Rendering
             try
             {
                 EnsureResources();
-                var light = next.Owner;
-                bool refreshBoard = !MapReady(next, light) || next.Dirty || TorchMoved(next, light, now);
-                Vector3 origin = refreshBoard ? TorchOrigin(light, now) : next.CaptureOrigin;
-                _camera.farClipPlane = light.Range;
-                _camera.backgroundColor = new Color(3f * light.Range * light.Range + 1f, 0f, 0f, 0f);
-                if (_capture.UsesCamera)
-                {
-                    float distance = QualitySettings.shadowDistance;
-                    try
-                    {
-                        SharedBatchRenderer.SetBatchShadowRenderingState(false);
-                        QualitySettings.shadowDistance = 0f;
-                        Render();
-                    }
-                    finally
-                    {
-                        QualitySettings.shadowDistance = distance;
-                        SharedBatchRenderer.SetBatchShadowRenderingState(true);
-                    }
-                }
-                else if (!refreshBoard)
-                    _capture.RefreshMiniatures(_camera, next.Cube, light, origin, _minis, miniatureMaterial);
-                else
-                    Render();
+                ExecuteSlotCapture(next, now, refreshBoard, miniatureMaterial);
 
-                next.CaptureState(light, now, origin, refreshBoard, _refreshInterval);
-                void Render() => _capture.Capture(_board, _camera, light, origin, next.Cube, _occluder, _floor,
-                    _floorMaterial, _minis, miniatureMaterial);
+                // At 60 Hz on D3D11, allow a second due update per frame (torch or miniature-only)
+                // so scenes with 4-5 torches still sustain a true 60 Hz per-torch shadow cadence.
+                if (!_capture.UsesCamera && _refreshInterval < DefaultRefreshInterval)
+                {
+                    var second = SelectNext(selected, now, false, out bool secondRefreshBoard);
+                    if (second != null && TryEnsureCube(second, now))
+                        ExecuteSlotCapture(second, now, secondRefreshBoard, miniatureMaterial);
+                }
             }
             catch (Exception ex)
             {
                 _failed = true;
                 _log.LogWarning($"Dynamic Lights disabled shadow captures for this board: {ex}");
             }
+        }
+
+        private void ExecuteSlotCapture(Slot slot, double now, bool refreshBoard, Material miniatureMaterial)
+        {
+            var light = slot.Owner;
+            Vector3 origin = refreshBoard ? TorchOrigin(light, now) : slot.CaptureOrigin;
+            _camera.farClipPlane = light.Range;
+            _camera.backgroundColor = new Color(3f * light.Range * light.Range + 1f, 0f, 0f, 0f);
+            if (_capture.UsesCamera)
+            {
+                float distance = QualitySettings.shadowDistance;
+                try
+                {
+                    SharedBatchRenderer.SetBatchShadowRenderingState(false);
+                    QualitySettings.shadowDistance = 0f;
+                    _capture.Capture(_board, _camera, light, origin, slot.Cube, _occluder, _floor,
+                        _floorMaterial, _minis, miniatureMaterial);
+                }
+                finally
+                {
+                    QualitySettings.shadowDistance = distance;
+                    SharedBatchRenderer.SetBatchShadowRenderingState(true);
+                }
+            }
+            else if (!refreshBoard)
+            {
+                _capture.RefreshMiniatures(_camera, slot.Cube, light, origin, slot.DirtyMiniatureFaces,
+                    _minis, miniatureMaterial);
+            }
+            else
+            {
+                _capture.Capture(_board, _camera, light, origin, slot.Cube, _occluder, _floor,
+                    _floorMaterial, _minis, miniatureMaterial);
+            }
+
+            slot.CaptureState(light, now, origin, refreshBoard, _refreshInterval);
         }
 
         public RenderTexture Map(LightEntry light, out Vector3 origin)
@@ -178,15 +215,17 @@ namespace TSDynamicLights.Rendering
             return null;
         }
 
-        private Slot SelectNext(IReadOnlyList<LightEntry> selected, double now)
+        private Slot SelectNext(IReadOnlyList<LightEntry> selected, double now, bool includeRequired, out bool refreshBoard)
         {
-            Slot next = null;
-            Slot moving = null;
+            Slot required = null;
+            Slot miniature = null;
+            Slot torch = null;
             foreach (var light in selected)
             {
                 if (!light.Enabled || light.Shadows == ShadowMode.Off) continue;
                 if (!_slots.TryGetValue(light, out Slot slot))
                 {
+                    if (!includeRequired) continue;
                     slot = new Slot { Owner = light };
                     _slots.Add(light, slot);
                 }
@@ -194,14 +233,22 @@ namespace TSDynamicLights.Rendering
                 if (now < slot.RetryAfter) continue;
                 if (!MapReady(slot, light) || slot.Dirty)
                 {
-                    if (next == null || slot.LastCaptureFrame < next.LastCaptureFrame) next = slot;
+                    if (includeRequired && (required == null || slot.LastBoardCaptureFrame < required.LastBoardCaptureFrame))
+                        required = slot;
+                    continue;
                 }
-                else if ((slot.MiniatureDirty && Due(now, slot.NextMiniatureCapture)) || TorchMoved(slot, light, now))
-                {
-                    if (moving == null || slot.LastCaptureFrame < moving.LastCaptureFrame) moving = slot;
-                }
+                if (slot.LastCaptureFrame == Time.frameCount) continue;
+                if (slot.DirtyMiniatureFaces != 0 && Due(now, slot.NextMiniatureCapture) &&
+                    (miniature == null || slot.LastCaptureFrame < miniature.LastCaptureFrame))
+                    miniature = slot;
+                if ((torch == null || slot.LastBoardCaptureFrame < torch.LastBoardCaptureFrame) &&
+                    TorchMoved(slot, light, now))
+                    torch = slot;
             }
-            return next ?? moving;
+            // A miniature-only pass never resets a torch's place in the full-capture queue.
+            refreshBoard = required != null || (torch != null &&
+                (miniature == null || torch.LastBoardCaptureFrame <= miniature.LastCaptureFrame));
+            return refreshBoard ? required ?? torch : miniature;
         }
 
         private static bool Due(double now, double deadline) => now + 0.000001 >= deadline;
@@ -217,7 +264,8 @@ namespace TSDynamicLights.Rendering
             ? light.Position + TorchFlicker.Offset(light.Id, (float)now) : light.Position;
 
         private static bool TorchMoved(Slot slot, LightEntry light, double now) =>
-            light.IsTorch && Due(now, slot.NextTorchCapture) && TorchOrigin(light, now) != slot.CaptureOrigin;
+            light.IsTorch && Due(now, slot.NextTorchCapture) &&
+            (TorchOrigin(light, now) - slot.CaptureOrigin).sqrMagnitude >= TorchCaptureDistanceSquared;
 
         private static bool MapReady(Slot slot, LightEntry light) =>
             slot.Ready && slot.Cube != null && slot.Cube.IsCreated() && slot.Matches(light);
@@ -277,13 +325,19 @@ namespace TSDynamicLights.Rendering
         private void MiniatureChanged(Bounds bounds)
         {
             foreach (var slot in _slots.Values)
+            {
                 if (slot.Ready && bounds.Intersects(slot.Influence))
-                    slot.MiniatureDirty = true;
+                {
+                    slot.DirtyMiniatureFaces |= CubemapFaceCommands.IntersectingFaces(bounds, slot.CaptureOrigin,
+                        slot.CapturedFaces);
+                }
+            }
         }
 
         private void ZoneChanged(ZonePresentation zone)
         {
             Bounds bounds = zone.ZoneBoundsWithOverlap;
+            _capture?.InvalidateZone(bounds);
             foreach (var slot in _slots.Values)
                 if (slot.Ready && bounds.Intersects(slot.Influence))
                     slot.Dirty = true;

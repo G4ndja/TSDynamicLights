@@ -77,6 +77,13 @@ namespace TSDynamicLights
             Shadows = mode;
         }
 
+        internal LightEntry Clone()
+        {
+            var copy = new LightEntry { Id = Id };
+            copy.Apply(this);
+            return copy;
+        }
+
         internal void Apply(LightEntry snapshot)
         {
             Name = snapshot.Name;
@@ -133,6 +140,28 @@ namespace TSDynamicLights
             Vector3.right, Vector3.left, Vector3.up, Vector3.down, Vector3.forward, Vector3.back
         };
 
+        public static bool TryVisibleBounds(LightEntry light, Vector3 cameraPosition, Plane[] planes,
+            float lightDistance, out Bounds bounds, out float distance)
+        {
+            bounds = default;
+            distance = 0f;
+            if (!light.Enabled || light.Intensity <= 0f || light.Color.maxColorComponent <= 0f) return false;
+
+            float distanceSq = (cameraPosition - light.Position).sqrMagnitude;
+            float limit = lightDistance + light.Range;
+            if (distanceSq >= limit * limit) return false;
+
+            bounds = Bounds(light);
+            if (light.IsTorch) bounds.Expand(2f * TorchFlicker.MotionRadius);
+            if (!GeometryUtility.TestPlanesAABB(planes, bounds)) return false;
+
+            distance = Mathf.Max(0f, Mathf.Sqrt(distanceSq) - light.Range);
+            return true;
+        }
+
+        public static float LodWeight(float distance, float cutoff, float maxFade) =>
+            Mathf.Clamp01((cutoff - distance) / Mathf.Min(maxFade, cutoff * 0.15f));
+
         public static Bounds Bounds(LightEntry light) => Bounds(light, light.Position);
 
         public static Bounds Bounds(LightEntry light, Vector3 position)
@@ -164,7 +193,7 @@ namespace TSDynamicLights
 
             // A cubemap face extends 54.74 degrees from its centre to its corners.
             // Keep adjacent faces available for the widest PCSS footprint at 256 px.
-            float limit = Mathf.Cos((light.Angle * 0.5f + 59f) * Mathf.Deg2Rad);
+            float limit = Mathf.Cos(Mathf.Min(180f, light.Angle * 0.5f + 60f) * Mathf.Deg2Rad);
             int mask = 0;
             for (int face = 0; face < FaceAxes.Length; ++face)
                 if (Vector3.Dot(light.Direction, FaceAxes[face]) >= limit)
@@ -174,6 +203,22 @@ namespace TSDynamicLights
 
         public static bool TryViewportBounds(Camera camera, Bounds bounds, out Vector4 rect)
         {
+            // Project the tight bounding sphere analytically in view space first so point lights
+            // whose sqrt(3)*Range AABB corner pokes behind nearClipPlane do not fall back to a
+            // fullscreen (0,0,1,1) quad when the camera is actually outside the light's sphere.
+            Vector4 sphereRect = new Vector4(0f, 0f, 1f, 1f);
+            if (!camera.orthographic)
+            {
+                float radius = bounds.extents.x == bounds.extents.y && bounds.extents.y == bounds.extents.z
+                    ? bounds.extents.x
+                    : bounds.extents.magnitude;
+                if (!TrySphereViewportRect(camera, bounds.center, radius, out sphereRect))
+                {
+                    rect = default;
+                    return false;
+                }
+            }
+
             Vector2 min = Vector2.one;
             Vector2 max = Vector2.zero;
             for (int corner = 0; corner < 8; ++corner)
@@ -184,17 +229,72 @@ namespace TSDynamicLights
                 Vector3 screen = camera.WorldToViewportPoint(p);
                 if (screen.z <= camera.nearClipPlane)
                 {
-                    // Frustum/AABB was tested first. Clipping a near-plane crossing
-                    // conservatively to the viewport keeps lights around the camera.
-                    rect = new Vector4(0, 0, 1, 1);
-                    return true;
+                    rect = sphereRect;
+                    return rect.z > rect.x && rect.w > rect.y;
                 }
                 min = Vector2.Min(min, screen);
                 max = Vector2.Max(max, screen);
             }
 
-            rect = new Vector4(Mathf.Clamp01(min.x), Mathf.Clamp01(min.y), Mathf.Clamp01(max.x), Mathf.Clamp01(max.y));
+            rect = new Vector4(
+                Mathf.Max(sphereRect.x, Mathf.Clamp01(min.x)),
+                Mathf.Max(sphereRect.y, Mathf.Clamp01(min.y)),
+                Mathf.Min(sphereRect.z, Mathf.Clamp01(max.x)),
+                Mathf.Min(sphereRect.w, Mathf.Clamp01(max.y)));
             return rect.z > rect.x && rect.w > rect.y;
+        }
+
+        private static bool TrySphereViewportRect(Camera camera, Vector3 worldCenter, float radius, out Vector4 rect)
+        {
+            Vector3 c = camera.worldToCameraMatrix.MultiplyPoint3x4(worldCenter);
+            float cz = -c.z;
+            float near = camera.nearClipPlane;
+            if (cz + radius <= near)
+            {
+                rect = default;
+                return false;
+            }
+            float limit = radius + near;
+            if (c.x * c.x + c.y * c.y + cz * cz <= limit * limit)
+            {
+                rect = new Vector4(0f, 0f, 1f, 1f);
+                return true;
+            }
+
+            Matrix4x4 proj = camera.projectionMatrix;
+            ProjectSphereAxis(c.x, cz, radius, near, proj.m00, proj.m02, out float minX, out float maxX);
+            ProjectSphereAxis(c.y, cz, radius, near, proj.m11, proj.m12, out float minY, out float maxY);
+            const float pad = 0.004f;
+            rect = new Vector4(
+                Mathf.Clamp01(minX - pad),
+                Mathf.Clamp01(minY - pad),
+                Mathf.Clamp01(maxX + pad),
+                Mathf.Clamp01(maxY + pad));
+            return rect.z > rect.x && rect.w > rect.y;
+        }
+
+        private static void ProjectSphereAxis(float ca, float cz, float r, float near, float scale, float offset,
+            out float minUv, out float maxUv)
+        {
+            float d2 = ca * ca + cz * cz;
+            float r2 = r * r;
+            if (d2 <= r2)
+            {
+                minUv = 0f;
+                maxUv = 1f;
+                return;
+            }
+            float invLen = 1f / Mathf.Sqrt(d2);
+            float sinA = r * invLen;
+            float cosA = Mathf.Sqrt(d2 - r2) * invLen;
+
+            float tMinA = ca * cosA - cz * sinA;
+            float tMinZ = cz * cosA + ca * sinA;
+            minUv = tMinZ <= near ? 0f : ((scale * tMinA) / tMinZ + offset) * 0.5f + 0.5f;
+
+            float tMaxA = ca * cosA + cz * sinA;
+            float tMaxZ = cz * cosA - ca * sinA;
+            maxUv = tMaxZ <= near ? 1f : ((scale * tMaxA) / tMaxZ + offset) * 0.5f + 0.5f;
         }
     }
 }

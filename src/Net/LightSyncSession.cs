@@ -17,18 +17,23 @@ namespace TSDynamicLights.Net
         private readonly ManualLogSource _log;
         private readonly ChunkReassembler _reassembler = new ChunkReassembler();
         private readonly HashSet<int> _requests = new HashSet<int>();
+        private readonly HashSet<int> _gmActors = new HashSet<int>();
         private Guid _board;
-        private int _localActor, _authority;
+        private int _localActor;
+        private bool _localGm;
+        private int _confirmedRemotePublisher;
         private ulong _observedEdit, _publishedRevision, _receivedRevision;
         private uint _transfer;
         private List<LightEntry> _remote;
         private bool _publish;
+        private bool _needsResync;
         private float _publishAt, _nextSend, _nextRequest, _nextPrune;
         private List<byte[]> _outbound;
         private int _target, _chunk;
 
-        public bool IsPublisher => _authority != 0 && _authority == _localActor;
-        public bool Following => _authority != 0 && !IsPublisher;
+        public bool IsPublisher => _board != Guid.Empty && _localActor > 0 && _localGm && _confirmedRemotePublisher == 0;
+        public bool Following => _board != Guid.Empty && _localActor > 0 &&
+            (!_localGm ? _gmActors.Count > 0 : _confirmedRemotePublisher != 0);
         public IReadOnlyList<LightEntry> Remote => _remote;
 
         public LightSyncSession(BoardLightStore store, ManualLogSource log)
@@ -37,24 +42,53 @@ namespace TSDynamicLights.Net
             _log = log;
         }
 
-        public void SetRoom(Guid board, int localActor, int authority)
+        public void SetRoom(Guid board, int localActor, bool localGm, HashSet<int> gmActors)
         {
-            if (_board == board && _localActor == localActor && _authority == authority) return;
-            bool sameBoard = board != Guid.Empty && _board == board && _localActor == localActor;
-            // A replacement GM continues from the last snapshot it received on this board.
-            if (sameBoard && authority == localActor && _remote != null)
+            bool boardOrActorChanged = _board != board || _localActor != localActor;
+            bool wasPublisher = IsPublisher;
+            bool wasFollowing = Following;
+            int prevPublisher = _confirmedRemotePublisher;
+
+            _gmActors.Clear();
+            if (gmActors != null)
+                foreach (int actor in gmActors)
+                    if (actor > 0) _gmActors.Add(actor);
+
+            if (boardOrActorChanged || _confirmedRemotePublisher != 0 &&
+                (!_gmActors.Contains(_confirmedRemotePublisher) || (localGm && localActor < _confirmedRemotePublisher)))
             {
-                _store.Adopt(_remote);
-                _remote = null;
+                _confirmedRemotePublisher = 0;
             }
-            else if (!sameBoard)
-                _remote = null;
-            else if (IsPublisher)
-                _remote = new List<LightEntry>(_store.Lights);
+
+            bool sameBoard = board != Guid.Empty && !boardOrActorChanged;
             _board = board;
             _localActor = localActor;
-            _authority = authority;
+            _localGm = localGm;
+
+            bool roleChanged = boardOrActorChanged || wasPublisher != IsPublisher ||
+                prevPublisher != _confirmedRemotePublisher || (wasFollowing != Following && _confirmedRemotePublisher == 0);
+            if (!roleChanged) return;
+
+            if (!sameBoard)
+            {
+                _remote = null;
+            }
+            else if (IsPublisher)
+            {
+                // Only adopt a received session snapshot if this GM has no saved lighting file
+                // of their own for this board yet — never overwrite existing saved board data.
+                if (_remote != null && _remote.Count > 0 && !_store.HasSavedFile && _store.Lights.Count == 0)
+                    _store.Adopt(_remote);
+                _remote = null;
+            }
+            else if (wasPublisher)
+            {
+                // Deep-clone so incoming ReuseLights mutations never touch _store.Lights references.
+                _remote = CloneLights(_store.Lights);
+            }
+
             _receivedRevision = 0;
+            _needsResync = !IsPublisher;
             _observedEdit = _store.Revision;
             _publish = IsPublisher;
             _publishAt = _nextRequest = _nextSend = 0;
@@ -68,31 +102,52 @@ namespace TSDynamicLights.Net
             if (_board == Guid.Empty || sender <= 0 || sender == _localActor) return;
             if (!PacketFraming.TryParseHeader(packet, out byte kind, out byte flags, out _, out _, out ushort chunks))
                 return;
-            if (IsPublisher)
+
+            if (kind == Request)
             {
-                if (kind == Request && flags == 0 && chunks == 1 && packet.Length == PacketFraming.HeaderSize + 16 &&
+                if (IsPublisher && flags == 0 && chunks == 1 && packet.Length == PacketFraming.HeaderSize + 16 &&
                     new Guid(new ReadOnlySpan<byte>(packet, PacketFraming.HeaderSize, 16)) == _board &&
                     _requests.Count < 64)
                     _requests.Add(sender);
                 return;
             }
 
-            if (!Following || sender != _authority || kind != Snapshot ||
-                !_reassembler.TryPushChunk(sender, packet, nowMs, out var snapshot)) return;
+            if (kind != Snapshot || !_gmActors.Contains(sender)) return;
+
+            // A local GM only yields authority to a lower-ID GM who actually has the mod
+            // and publishes a valid snapshot for this board; modless co-GMs never block editing.
+            if (_localGm && sender > _localActor) return;
+            if (_confirmedRemotePublisher != 0 && sender > _confirmedRemotePublisher) return;
+
+            if (!_reassembler.TryPushChunk(sender, packet, nowMs, out var snapshot)) return;
             byte[] payload = snapshot.Payload;
             if (payload.Length <= SnapshotHeader || new Guid(new ReadOnlySpan<byte>(payload, 0, 16)) != _board)
                 return;
             ulong revision = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(
                 new ReadOnlySpan<byte>(payload, 16, 8));
-            if (revision <= _receivedRevision) return;
+
+            bool publisherSwitched = _confirmedRemotePublisher != sender;
+            if (!publisherSwitched && revision <= _receivedRevision) return;
 
             try
             {
                 var lights = BoardLightStore.DecodeSnapshot(Utf8.GetString(payload, SnapshotHeader,
                     payload.Length - SnapshotHeader));
+
+                if (_localGm && _confirmedRemotePublisher == 0)
+                {
+                    // Yield to the lower-ID modded GM cleanly without mutating _store.Lights.
+                    _outbound = null;
+                    _publish = false;
+                    _requests.Clear();
+                    _remote = CloneLights(_store.Lights);
+                }
+
                 if (_remote != null) ReuseLights(lights);
                 _remote = lights;
+                _confirmedRemotePublisher = sender;
                 _receivedRevision = revision;
+                _needsResync = false;
             }
             catch (Exception ex) when (ex is JsonException || ex is IOException || ex is DecoderFallbackException)
             {
@@ -100,10 +155,18 @@ namespace TSDynamicLights.Net
             }
         }
 
+        private static List<LightEntry> CloneLights(IReadOnlyList<LightEntry> source)
+        {
+            var copy = new List<LightEntry>(source.Count);
+            for (int i = 0; i < source.Count; ++i)
+                copy.Add(source[i].Clone());
+            return copy;
+        }
+
         private void ReuseLights(List<LightEntry> lights)
         {
             var previous = new Dictionary<string, LightEntry>(_remote.Count);
-            foreach (var light in _remote) previous.Add(light.Id, light);
+            foreach (var light in _remote) previous[light.Id] = light;
             for (int i = 0; i < lights.Count; ++i)
             {
                 var current = lights[i];
@@ -120,16 +183,19 @@ namespace TSDynamicLights.Net
                 if (now >= _nextPrune)
                 {
                     _nextPrune = now + 2f;
-                    _reassembler.PruneExpired(nowMs);
+                    if (_reassembler.PruneExpired(nowMs) > 0)
+                        _needsResync = true;
                 }
-                if (_receivedRevision == 0 && now >= _nextRequest)
+                if ((_receivedRevision == 0 || _needsResync) && now >= _nextRequest)
                 {
                     _nextRequest = now + 4f;
-                    send(_authority, PacketFraming.EncodeMessage(Request, _board.ToByteArray(), ++_transfer)[0]);
+                    int requestTarget = GetRequestTarget();
+                    if (requestTarget >= 0)
+                        send(requestTarget, PacketFraming.EncodeMessage(Request, _board.ToByteArray(), ++_transfer)[0]);
                 }
                 return;
             }
-            if (!IsPublisher || !_store.Ready || _store.Error != null) return;
+            if (!IsPublisher || !_store.CanEdit || _store.Error != null) return;
 
             if (_store.Revision != _observedEdit)
             {
@@ -168,6 +234,22 @@ namespace TSDynamicLights.Net
                 }
                 if (++_chunk == _outbound.Count) _outbound = null;
             }
+        }
+
+        private int GetRequestTarget()
+        {
+            if (_confirmedRemotePublisher > 0 && _gmActors.Contains(_confirmedRemotePublisher))
+                return _confirmedRemotePublisher;
+            int singleGm = -1;
+            int remoteGmCount = 0;
+            foreach (int gm in _gmActors)
+            {
+                if (gm == _localActor) continue;
+                singleGm = gm;
+                ++remoteGmCount;
+            }
+            if (remoteGmCount == 0) return -1;
+            return remoteGmCount == 1 ? singleGm : 0;
         }
 
         private List<byte[]> BuildSnapshot()

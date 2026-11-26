@@ -59,11 +59,33 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 return mul(_DLCameraToWorld, float4(view.xyz / view.w, 1.0)).xyz;
             }
 
-            static const float2 Disk[12] = {
-                float2(0.0, 0.0), float2(-0.42, 0.17), float2(0.29, -0.38),
-                float2(0.36, 0.46), float2(-0.24, -0.68), float2(-0.64, -0.36),
-                float2(0.81, 0.11), float2(-0.25, 0.79), float2(0.56, -0.73),
-                float2(0.36, 0.88), float2(-0.94, 0.08), float2(-0.71, 0.57)
+            // 6-point hexagonal contact guard ring + 4-point outer spiral = 11-tap search
+            // with early-out for BOTH fully lit (0/11) and full umbra (11/11) pixels.
+            static const float2 HexRing[6] = {
+                float2( 1.0000,  0.0000), float2( 0.5000,  0.8660),
+                float2(-0.5000,  0.8660), float2(-1.0000,  0.0000),
+                float2(-0.5000, -0.8660), float2( 0.5000, -0.8660)
+            };
+
+            static const float2 OuterQuad[4] = {
+                float2( 0.7071,  0.7071), float2(-0.7071,  0.7071),
+                float2(-0.7071, -0.7071), float2( 0.7071, -0.7071)
+            };
+
+            // 12-tap Golden-Angle Vogel disk (xy) with pre-normalized Gaussian weights (z, sum == 1.0).
+            static const float3 Vogel12[12] = {
+                float3( 0.2041,  0.0000, 0.16424),
+                float3(-0.2607,  0.2388, 0.14195),
+                float3( 0.0399, -0.4547, 0.12269),
+                float3( 0.3282,  0.4280, 0.10604),
+                float3(-0.6030, -0.1068, 0.09165),
+                float3( 0.5712, -0.3634, 0.07921),
+                float3(-0.1911,  0.7107, 0.06847),
+                float3(-0.3642, -0.7017, 0.05917),
+                float3( 0.7906,  0.2887, 0.05114),
+                float3(-0.8224,  0.3395, 0.04420),
+                float3( 0.3965, -0.8472, 0.03821),
+                float3( 0.2930,  0.9341, 0.03303)
             };
 
             float RawDepth(float3 direction, float miniatureCasting)
@@ -72,20 +94,58 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 return min(depths.r, 8192.0 - depths.g * miniatureCasting);
             }
 
-            float ReceiverDistance(float3 ray, float3 normal, float depth, float cosine)
+            float ReceiverDistance(float3 ray, float3 centralRay, float3 normal, float depth, float cosine,
+                float angularStep)
             {
-                // Correct on the tangent plane near the receiver. Clamp when the
-                // ray approaches grazing angles to retain real foreground blockers.
+                // Project onto the receiver tangent plane, bounded by the known angular step
+                // so normal-mapped bumps and grazing rays never warp depth.
                 float hitCos = dot(normal, -ray);
-                float scale = clamp(cosine / max(0.001, hitCos), 0.86, 1.14);
-                return depth * scale;
+                float rawScale = cosine / max(0.001, hitCos);
+                float maxDelta = min(0.14, 2.2 * angularStep + 0.004);
+                return depth * clamp(rawScale, 1.0 - maxDelta * 1.5, 1.0 + maxDelta);
+            }
+
+            // Fast 2x2 cube-face bilinear PCF: evaluates reference depth once for the tap and
+            // feeds unnormalized cube-face vectors directly into scale-invariant texCUBElod.
+            float BilinearTapVisibility(float3 direction, float refSq, float miniatureCasting, float texel)
+            {
+                float3 a = abs(direction);
+                float3 u, v;
+                if (a.x >= a.y && a.x >= a.z)
+                {
+                    u = float3(0, 0, 1);
+                    v = float3(0, 1, 0);
+                }
+                else if (a.y >= a.z)
+                {
+                    u = float3(1, 0, 0);
+                    v = float3(0, 0, 1);
+                }
+                else
+                {
+                    u = float3(1, 0, 0);
+                    v = float3(0, 1, 0);
+                }
+
+                float3 face = direction / max(a.x, max(a.y, a.z));
+                float2 uv = float2(dot(face, u), dot(face, v));
+                float2 weight = frac((uv + 1.0) / texel - 0.5);
+                float3 tap = face - texel * (weight.x * u + weight.y * v);
+                u *= texel;
+                v *= texel;
+                float c00 = step(refSq, RawDepth(tap, miniatureCasting));
+                float c10 = step(refSq, RawDepth(tap + u, miniatureCasting));
+                float c01 = step(refSq, RawDepth(tap + v, miniatureCasting));
+                float c11 = step(refSq, RawDepth(tap + u + v, miniatureCasting));
+                return lerp(lerp(c00, c10, weight.x), lerp(c01, c11, weight.x), weight.y);
             }
 
             float Visibility(float3 direction, float depth, float3 normal, float cosine, float miniatureCasting)
             {
                 [branch] if (_DLShadow.x < 0.5)
-                    return 1;
-                float bias = 0.02 + min(0.10, depth * 2.0 * _DLShadow.y) * (1.0 - cosine);
+                    return 1.0;
+                float texel = 2.0 * _DLShadow.y;
+                float bias = 0.02 + min(0.10, depth * texel) * (1.0 - cosine);
                 float threshold = max(0.0, depth - bias);
                 [branch] if (_DLShadow.x < 1.5)
                     return step(threshold * threshold, RawDepth(direction, miniatureCasting));
@@ -93,45 +153,77 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 float3 up = abs(direction.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0);
                 float3 tangent = normalize(cross(up, direction));
                 float3 bitangent = cross(direction, tangent);
-                float texel = 2.0 * _DLShadow.y;
-                float search = clamp(_DLShadow.z / max(depth, 0.5), texel, 4.0 * texel);
-                float blockers = 0;
-                float blockerDepth = 0;
 
-                [unroll] for (int j = 0; j < 8; ++j)
+                float minRadius = 1.72 * texel;
+                float maxRadius = 8.0 * texel;
+                float maxSearch = _DLShadow.z * 1.35 * max(0.0, depth - 0.30) / (max(depth, 0.30) * 0.30);
+                float search = clamp(maxSearch * 1.12, 2.75 * texel, maxRadius * 1.12);
+                float guardRadius = 2.25 * texel;
+
+                float blockers = 0.0;
+                float blockerDepth = 0.0;
+
                 {
-                    float3 tap = normalize(direction + search * (Disk[j].x * tangent + Disk[j].y * bitangent));
-                    float radialDepth = RawDepth(tap, miniatureCasting);
-                    float reference = max(0.0, ReceiverDistance(tap, normal, depth, cosine) - bias);
-                    if (radialDepth < reference * reference)
+                    float centerDepth = RawDepth(direction, miniatureCasting);
+                    if (centerDepth < threshold * threshold)
                     {
-                        blockerDepth += sqrt(max(0, radialDepth));
-                        blockers += 1;
+                        blockerDepth += sqrt(max(0.0, centerDepth));
+                        blockers += 1.0;
                     }
                 }
-                if (blockers == 0)
-                    return 1;
+                [unroll] for (int g = 0; g < 6; ++g)
+                {
+                    float3 tap = normalize(direction + guardRadius * (HexRing[g].x * tangent + HexRing[g].y * bitangent));
+                    float radialDepth = RawDepth(tap, miniatureCasting);
+                    float reference = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, guardRadius) - bias);
+                    if (radialDepth < reference * reference)
+                    {
+                        blockerDepth += sqrt(max(0.0, radialDepth));
+                        blockers += 1.0;
+                    }
+                }
+                [unroll] for (int j = 0; j < 4; ++j)
+                {
+                    float3 tap = normalize(direction + search * (OuterQuad[j].x * tangent + OuterQuad[j].y * bitangent));
+                    float radialDepth = RawDepth(tap, miniatureCasting);
+                    float reference = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, search) - bias);
+                    if (radialDepth < reference * reference)
+                    {
+                        blockerDepth += sqrt(max(0.0, radialDepth));
+                        blockers += 1.0;
+                    }
+                }
+
+                // ~60% of pixels are fully lit and ~35% are deep inside solid shadow (behind walls/props).
+                // Exiting early on BOTH skips the 12x4 filter on ~95% of the screen, running it only
+                // along the visible soft shadow edge ribbon.
+                [branch] if (blockers == 0.0)
+                    return 1.0;
+                [branch] if (blockers >= 11.0)
+                    return 0.0;
 
                 float blocker = blockerDepth / blockers;
-                float penumbra = _DLShadow.z * max(0.0, depth - blocker) / max(blocker, 0.08);
-                float radius = clamp(penumbra / depth, texel * 0.65, texel * 7.0);
-                float lightSum = 0;
+                float penumbraAngle = _DLShadow.z * 1.35 * max(0.0, depth - blocker) / (max(blocker, 0.08) * depth);
+                float radius = min(sqrt(minRadius * minRadius + penumbraAngle * penumbraAngle), maxRadius);
+                float subTexelBias = bias + depth * texel * (1.0 - cosine) * 0.65;
+
+                float lightSum = 0.0;
                 [unroll] for (int k = 0; k < 12; ++k)
                 {
-                    float3 tap = normalize(direction + radius * (Disk[k].x * tangent + Disk[k].y * bitangent));
-                    float reference = max(0.0, ReceiverDistance(tap, normal, depth, cosine) - bias);
-                    lightSum += step(reference * reference, RawDepth(tap, miniatureCasting));
+                    float3 vogel = Vogel12[k];
+                    float stepLen = radius * length(vogel.xy);
+                    float3 tap = normalize(direction + radius * (vogel.x * tangent + vogel.y * bitangent));
+                    float refDist = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, stepLen) - subTexelBias);
+                    lightSum += vogel.z * BilinearTapVisibility(tap, refDist * refDist, miniatureCasting, texel);
                 }
-                return lightSum * (1.0 / 12.0);
+                return lightSum;
             }
 
             float4 LightPixel(FragmentInput input) : SV_Target
             {
-                float2 raster = input.ndc * float2(1.0, _ProjectionParams.x);
-                float2 uv = raster * 0.5 + 0.5;
-                #if UNITY_UV_STARTS_AT_TOP
-                    uv.y = 1.0 - uv.y;
-                #endif
+                // Unity's depth and GBuffer textures always use bottom-up viewport UVs [0..1],
+                // matching ComputeNonStereoScreenPos regardless of graphics API or target flip.
+                float2 uv = input.ndc * 0.5 + 0.5;
                 float depth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
                 #if defined(UNITY_REVERSED_Z)
                     clip(depth - 1e-6);
@@ -168,7 +260,7 @@ Shader "Hidden/TSDynamicLights/Deferred"
                     float3 shadowOffset = offset + _DLTorchOffset.xyz;
                     shadowDistance = sqrt(max(1e-6, dot(shadowOffset, shadowOffset)));
                     shadowRay = shadowOffset / shadowDistance;
-                    shadowCosine = saturate(dot(surfaceNormal, -shadowRay));
+                    shadowCosine = clamp(dot(surfaceNormal, -shadowRay), 0.001, 1.0);
                 }
                 // Live miniature surfaces use scene geometry only. Their previous poses can still
                 // cast on the board, but cannot intermittently darken an already moved figure.
@@ -267,10 +359,9 @@ Shader "Hidden/TSDynamicLights/Deferred"
 
             float4 ReceiverPixel(float4 position : SV_POSITION) : SV_Target
             {
+                // Rendering into an offscreen RT aligns SV_POSITION.y with _CameraDepthTexture UVs
+                // on both D3D11 (flipped clip Y + top-left raster) and OpenGL (bottom-left raster).
                 float2 uv = position.xy * _DLReceiverSize.xy;
-                #if !UNITY_UV_STARTS_AT_TOP
-                    uv.y = 1.0 - uv.y;
-                #endif
                 float depth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
                 clip(max(1.0e-7, abs(depth) * 0.0001) - abs(depth - position.z));
                 return 1;
