@@ -8,6 +8,18 @@ using Object = UnityEngine.Object;
 
 namespace TSDynamicLights.Rendering
 {
+    internal readonly struct ShadowCandidate
+    {
+        public readonly LightEntry Light;
+        public readonly Vector4 ViewportRect;
+
+        public ShadowCandidate(LightEntry light, Vector4 viewportRect)
+        {
+            Light = light;
+            ViewportRect = viewportRect;
+        }
+    }
+
     internal sealed class ShadowCache : IDisposable
     {
         private const float IdleSeconds = 5f;
@@ -15,11 +27,16 @@ namespace TSDynamicLights.Rendering
         private const double DefaultRefreshInterval = 1.0 / 30;
         // Tiny deadband (0.3 mm) only skips paused/identical time while allowing smooth 30/60 Hz motion.
         private const float TorchCaptureDistanceSquared = 0.0003f * 0.0003f;
+        // Maximum pixels rasterized across two captures in a single frame (equivalent to two 6-face 512 cubemaps).
+        private const int MaxDualCapturePixelsPerFrame = 2 * 6 * 512 * 512;
 
         private sealed class Slot
         {
             public LightEntry Owner;
             public RenderTexture Cube;
+            public RenderTexture MiniatureCube;
+            public int SlotResolution;
+            public int TargetResolution;
             public Vector3 Position;
             public Vector3 CaptureOrigin;
             public Vector3 Direction;
@@ -28,11 +45,14 @@ namespace TSDynamicLights.Rendering
             public LightKind Kind;
             public Bounds Influence;
             public bool Dirty;
+            public int NeededFaces = 63;
             public int CapturedFaces;
             public int DirtyMiniatureFaces;
+            public int PopulatedMiniatureFaces;
             public bool Ready;
             public bool Torch;
             public double LastUsed;
+            public double DowngradeCandidateSince;
             public int LastCaptureFrame = -1;
             public int LastBoardCaptureFrame = -1;
             public double NextMiniatureCapture;
@@ -42,34 +62,12 @@ namespace TSDynamicLights.Rendering
             public bool Matches(LightEntry light) => Position == light.Position && Range == light.Range &&
                 Torch == light.IsTorch && Kind == light.Kind &&
                 (Kind == LightKind.Point || (Direction == light.Direction && Angle == light.Angle));
-
-            public void CaptureState(LightEntry light, double now, Vector3 origin, bool boardRefreshed,
-                double refreshInterval)
-            {
-                Position = light.Position;
-                CaptureOrigin = origin;
-                Range = light.Range;
-                Direction = light.Direction;
-                Angle = light.Angle;
-                Kind = light.Kind;
-                Influence = LightVolume.Bounds(light, origin);
-                Torch = light.IsTorch;
-                Dirty = false;
-                DirtyMiniatureFaces = 0;
-                LastCaptureFrame = Time.frameCount;
-                NextMiniatureCapture = AdvanceDeadline(NextMiniatureCapture, now, refreshInterval);
-                if (boardRefreshed)
-                {
-                    CapturedFaces = LightVolume.ShadowFaces(light);
-                    LastBoardCaptureFrame = LastCaptureFrame;
-                    NextTorchCapture = AdvanceDeadline(NextTorchCapture, now, refreshInterval);
-                }
-                Ready = true;
-            }
         }
 
         private readonly Dictionary<LightEntry, Slot> _slots = new Dictionary<LightEntry, Slot>();
+        private readonly Dictionary<int, RenderTexture> _sharedDepths = new Dictionary<int, RenderTexture>();
         private readonly List<LightEntry> _expired = new List<LightEntry>();
+        private readonly List<LightEntry> _lightBuffer = new List<LightEntry>();
         private int _resolution;
         private readonly ManualLogSource _log;
         private BoardPresentation _board;
@@ -83,6 +81,7 @@ namespace TSDynamicLights.Rendering
         private double _refreshInterval = DefaultRefreshInterval;
         private readonly MiniatureCasters _minis = new MiniatureCasters();
         private readonly Action<Bounds> _miniatureChanged;
+        private readonly Func<int, RenderTexture> _getDepthDelegate;
 
         public int Resolution => _resolution;
         public bool Available => !_failed;
@@ -93,6 +92,7 @@ namespace TSDynamicLights.Rendering
             _resolution = resolution;
             _log = log;
             _miniatureChanged = MiniatureChanged;
+            _getDepthDelegate = GetSharedDepth;
         }
 
         public void SetRefreshRate(int framesPerSecond)
@@ -116,6 +116,7 @@ namespace TSDynamicLights.Rendering
             _failed = false;
             _nextAllocationWarning = 0;
             ClearSlots();
+            ReleaseSharedDepths();
         }
 
         public void UseBoard(BoardPresentation board)
@@ -129,36 +130,54 @@ namespace TSDynamicLights.Rendering
             _failed = false;
             _nextAllocationWarning = 0f;
             ClearSlots();
+            ReleaseSharedDepths();
             if (_board != null) _board.OnZoneHasPresented += ZoneChanged;
         }
 
-        public void Update(IReadOnlyList<LightEntry> selected, Material miniatureMaterial)
+        public void Update(Camera mainCamera, Plane[] cameraPlanes, IReadOnlyList<ShadowCandidate> selected, Material miniatureMaterial)
         {
             if (_board == null) return;
 
             double now = Time.unscaledTimeAsDouble;
             Slot next = null;
             bool refreshBoard = false;
+            int facesToRender = 0;
             if (!_failed && selected.Count != 0 && CameraController.HasInstance && ViewPointManager.HasInstance)
             {
-                _minis.Update(selected, _miniatureChanged, now, _refreshInterval);
-                next = SelectNext(selected, now, true, out refreshBoard);
+                _lightBuffer.Clear();
+                for (int i = 0; i < selected.Count; ++i)
+                    _lightBuffer.Add(selected[i].Light);
+
+                _minis.Update(_lightBuffer, _miniatureChanged, now, _refreshInterval);
+                PrepareCandidates(mainCamera, cameraPlanes, selected, now);
+                next = SelectNext(selected, now, true, out refreshBoard, out facesToRender);
             }
             ReleaseIdle(now);
-            if (next == null || !TryEnsureCube(next, now)) return;
+            if (next == null) return;
 
             try
             {
                 EnsureResources();
-                ExecuteSlotCapture(next, now, refreshBoard, miniatureMaterial);
+                if (!TryEnsureBoardCube(next, now)) return;
+                int pixelsRendered = ExecuteSlotCapture(next, now, refreshBoard, facesToRender, miniatureMaterial);
 
-                // At 60 Hz on D3D11, allow a second due update per frame (torch or miniature-only)
-                // so scenes with 4-5 torches still sustain a true 60 Hz per-torch shadow cadence.
+                // On D3D11 at 60 Hz, allow a second update per frame when within the 512-equivalent pixel budget
+                // (or whenever the second pass is a lightweight miniature-only refresh).
                 if (!_capture.UsesCamera && _refreshInterval < DefaultRefreshInterval)
                 {
-                    var second = SelectNext(selected, now, false, out bool secondRefreshBoard);
-                    if (second != null && TryEnsureCube(second, now))
-                        ExecuteSlotCapture(second, now, secondRefreshBoard, miniatureMaterial);
+                    var second = SelectNext(selected, now, false, out bool secondRefreshBoard, out int secondFaces);
+                    if (second != null)
+                    {
+                        int secondRes = second.TargetResolution > 0 ? second.TargetResolution : _resolution;
+                        int estimatedSecondPixels = secondRefreshBoard
+                            ? CountBits(secondFaces) * secondRes * secondRes
+                            : 0;
+                        if ((!secondRefreshBoard || pixelsRendered + estimatedSecondPixels <= MaxDualCapturePixelsPerFrame) &&
+                            TryEnsureBoardCube(second, now))
+                        {
+                            ExecuteSlotCapture(second, now, secondRefreshBoard, secondFaces, miniatureMaterial);
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -168,12 +187,61 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        private void ExecuteSlotCapture(Slot slot, double now, bool refreshBoard, Material miniatureMaterial)
+        private void PrepareCandidates(Camera mainCamera, Plane[] cameraPlanes, IReadOnlyList<ShadowCandidate> selected, double now)
+        {
+            for (int i = 0; i < selected.Count; ++i)
+            {
+                LightEntry light = selected[i].Light;
+                if (!light.Enabled || light.Shadows == ShadowMode.Off) continue;
+                if (!_slots.TryGetValue(light, out Slot slot))
+                {
+                    slot = new Slot { Owner = light };
+                    _slots.Add(light, slot);
+                }
+                slot.LastUsed = now;
+
+                Vector3 refOrigin = slot.Ready && slot.Matches(light) && !light.IsTorch
+                    ? slot.CaptureOrigin
+                    : TorchOrigin(light, now);
+                int visibleFaces = LightVolume.VisibleShadowFaces(cameraPlanes, light, refOrigin);
+                slot.NeededFaces = visibleFaces != 0 ? visibleFaces : LightVolume.ShadowFaces(light);
+
+                // Static lights only upgrade resolution when zooming in (never wasting captures on zoom-out);
+                // flickering torches adapt in both directions with hysteresis.
+                int curRes = slot.Cube != null && slot.Cube.IsCreated() ? slot.SlotResolution : 0;
+                int desired = LightVolume.SelectShadowResolution(light, mainCamera, selected[i].ViewportRect,
+                    _resolution, curRes, light.IsTorch);
+                if (curRes > 0 && desired < curRes)
+                {
+                    if (slot.DowngradeCandidateSince <= 0.0)
+                        slot.DowngradeCandidateSince = now;
+                    if (now - slot.DowngradeCandidateSince < 0.5)
+                        desired = curRes;
+                }
+                else
+                {
+                    slot.DowngradeCandidateSince = 0.0;
+                }
+                slot.TargetResolution = desired;
+            }
+        }
+
+        private int ExecuteSlotCapture(Slot slot, double now, bool refreshBoard, int facesToRender, Material miniatureMaterial)
         {
             var light = slot.Owner;
-            Vector3 origin = refreshBoard ? TorchOrigin(light, now) : slot.CaptureOrigin;
+            bool incrementalStatic = refreshBoard && slot.Ready && !slot.Dirty && slot.Matches(light) &&
+                !light.IsTorch && slot.Cube != null && slot.SlotResolution == slot.TargetResolution &&
+                (facesToRender & slot.CapturedFaces) == 0;
+
+            Vector3 origin = refreshBoard
+                ? (incrementalStatic ? slot.CaptureOrigin : TorchOrigin(light, now))
+                : slot.CaptureOrigin;
+
             _camera.farClipPlane = light.Range;
             _camera.backgroundColor = new Color(3f * light.Range * light.Range + 1f, 0f, 0f, 0f);
+
+            RenderTexture EnsureMini() => TryEnsureMiniatureCube(slot, now);
+
             if (_capture.UsesCamera)
             {
                 float distance = QualitySettings.shadowDistance;
@@ -181,8 +249,11 @@ namespace TSDynamicLights.Rendering
                 {
                     SharedBatchRenderer.SetBatchShadowRenderingState(false);
                     QualitySettings.shadowDistance = 0f;
-                    _capture.Capture(_board, _camera, light, origin, slot.Cube, _occluder, _floor,
-                        _floorMaterial, _minis, miniatureMaterial);
+                    int pop = _capture.Capture(_board, _camera, light, origin, facesToRender, slot.Cube, null,
+                        _occluder, _floor, _floorMaterial, _minis, miniatureMaterial, EnsureMini, null);
+                    slot.PopulatedMiniatureFaces = incrementalStatic
+                        ? (slot.PopulatedMiniatureFaces & ~facesToRender) | pop
+                        : pop;
                 }
                 finally
                 {
@@ -192,63 +263,150 @@ namespace TSDynamicLights.Rendering
             }
             else if (!refreshBoard)
             {
-                _capture.RefreshMiniatures(_camera, slot.Cube, light, origin, slot.DirtyMiniatureFaces,
-                    _minis, miniatureMaterial);
+                int dirtyMask = facesToRender;
+                int pop = _capture.RefreshMiniatures(_camera, light, origin, dirtyMask, _minis, miniatureMaterial,
+                    EnsureMini, _getDepthDelegate);
+                slot.PopulatedMiniatureFaces = (slot.PopulatedMiniatureFaces & ~dirtyMask) | pop;
             }
             else
             {
-                _capture.Capture(_board, _camera, light, origin, slot.Cube, _occluder, _floor,
-                    _floorMaterial, _minis, miniatureMaterial);
+                RenderTexture sharedDepth = GetSharedDepth(slot.SlotResolution);
+                int pop = _capture.Capture(_board, _camera, light, origin, facesToRender, slot.Cube, sharedDepth,
+                    _occluder, _floor, _floorMaterial, _minis, miniatureMaterial, EnsureMini, _getDepthDelegate);
+                slot.PopulatedMiniatureFaces = incrementalStatic
+                    ? (slot.PopulatedMiniatureFaces & ~facesToRender) | pop
+                    : pop;
             }
 
-            slot.CaptureState(light, now, origin, refreshBoard, _refreshInterval);
+            if (slot.PopulatedMiniatureFaces == 0 && slot.MiniatureCube != null && !slot.Torch)
+            {
+                // Keep allocated miniature cube warm for torches/active combat, release on static empty lights if idle.
+            }
+
+            slot.Position = light.Position;
+            slot.CaptureOrigin = origin;
+            slot.Range = light.Range;
+            slot.Direction = light.Direction;
+            slot.Angle = light.Angle;
+            slot.Kind = light.Kind;
+            slot.Influence = LightVolume.Bounds(light, origin);
+            slot.Torch = light.IsTorch;
+            slot.LastCaptureFrame = Time.frameCount;
+
+            if (refreshBoard)
+            {
+                slot.Dirty = false;
+                slot.DirtyMiniatureFaces &= ~facesToRender;
+                slot.CapturedFaces = incrementalStatic ? (slot.CapturedFaces | facesToRender) : facesToRender;
+                slot.LastBoardCaptureFrame = slot.LastCaptureFrame;
+                slot.NextTorchCapture = AdvanceDeadline(slot.NextTorchCapture, now, _refreshInterval);
+                slot.NextMiniatureCapture = AdvanceDeadline(slot.NextMiniatureCapture, now, _refreshInterval);
+            }
+            else
+            {
+                slot.DirtyMiniatureFaces &= ~facesToRender;
+                slot.NextMiniatureCapture = AdvanceDeadline(slot.NextMiniatureCapture, now, _refreshInterval);
+            }
+
+            slot.Ready = true;
+            return refreshBoard ? CountBits(facesToRender) * slot.SlotResolution * slot.SlotResolution : 0;
         }
 
-        public RenderTexture Map(LightEntry light, out Vector3 origin)
+        public RenderTexture Map(LightEntry light, out Vector3 origin, out RenderTexture miniatureMap, out int miniatureFaceMask)
         {
             if (!_failed && _slots.TryGetValue(light, out Slot slot) && MapReady(slot, light))
             {
                 origin = slot.CaptureOrigin;
+                miniatureFaceMask = slot.MiniatureCube != null && slot.MiniatureCube.IsCreated()
+                    ? slot.PopulatedMiniatureFaces
+                    : 0;
+                miniatureMap = miniatureFaceMask != 0 ? slot.MiniatureCube : null;
                 return slot.Cube;
             }
             origin = default;
+            miniatureMap = null;
+            miniatureFaceMask = 0;
             return null;
         }
 
-        private Slot SelectNext(IReadOnlyList<LightEntry> selected, double now, bool includeRequired, out bool refreshBoard)
+        private Slot SelectNext(IReadOnlyList<ShadowCandidate> selected, double now, bool includeRequired,
+            out bool refreshBoard, out int facesToRender)
         {
             Slot required = null;
+            int requiredFaces = 0;
             Slot miniature = null;
+            int miniatureFaces = 0;
             Slot torch = null;
-            foreach (var light in selected)
+            int torchFaces = 0;
+
+            for (int i = 0; i < selected.Count; ++i)
             {
+                LightEntry light = selected[i].Light;
                 if (!light.Enabled || light.Shadows == ShadowMode.Off) continue;
-                if (!_slots.TryGetValue(light, out Slot slot))
-                {
-                    if (!includeRequired) continue;
-                    slot = new Slot { Owner = light };
-                    _slots.Add(light, slot);
-                }
-                slot.LastUsed = now;
+                if (!_slots.TryGetValue(light, out Slot slot)) continue;
                 if (now < slot.RetryAfter) continue;
-                if (!MapReady(slot, light) || slot.Dirty)
+
+                bool matches = MapReady(slot, light);
+                bool resChanged = matches && slot.TargetResolution > 0 && slot.SlotResolution != slot.TargetResolution;
+                int missingStaticFaces = matches && !slot.Dirty && !resChanged && !light.IsTorch
+                    ? (slot.NeededFaces & ~slot.CapturedFaces)
+                    : 0;
+
+                if (!matches || slot.Dirty || resChanged || missingStaticFaces != 0)
                 {
                     if (includeRequired && (required == null || slot.LastBoardCaptureFrame < required.LastBoardCaptureFrame))
+                    {
                         required = slot;
+                        requiredFaces = missingStaticFaces != 0 ? missingStaticFaces : slot.NeededFaces;
+                    }
                     continue;
                 }
+
                 if (slot.LastCaptureFrame == Time.frameCount) continue;
-                if (slot.DirtyMiniatureFaces != 0 && Due(now, slot.NextMiniatureCapture) &&
+
+                int dueMiniFaces = slot.DirtyMiniatureFaces & slot.NeededFaces;
+                if (dueMiniFaces != 0 && Due(now, slot.NextMiniatureCapture) &&
                     (miniature == null || slot.LastCaptureFrame < miniature.LastCaptureFrame))
+                {
                     miniature = slot;
+                    miniatureFaces = dueMiniFaces;
+                }
+
                 if ((torch == null || slot.LastBoardCaptureFrame < torch.LastBoardCaptureFrame) &&
                     TorchMoved(slot, light, now))
+                {
                     torch = slot;
+                    torchFaces = slot.NeededFaces;
+                }
             }
+
             // A miniature-only pass never resets a torch's place in the full-capture queue.
-            refreshBoard = required != null || (torch != null &&
-                (miniature == null || torch.LastBoardCaptureFrame <= miniature.LastCaptureFrame));
-            return refreshBoard ? required ?? torch : miniature;
+            if (required != null)
+            {
+                refreshBoard = true;
+                facesToRender = requiredFaces;
+                return required;
+            }
+            if (torch != null && (miniature == null || torch.LastBoardCaptureFrame <= miniature.LastCaptureFrame))
+            {
+                refreshBoard = true;
+                facesToRender = torchFaces;
+                return torch;
+            }
+            refreshBoard = false;
+            facesToRender = miniatureFaces;
+            return miniature;
+        }
+
+        private static int CountBits(int mask)
+        {
+            int c = 0;
+            while (mask != 0)
+            {
+                c += mask & 1;
+                mask >>= 1;
+            }
+            return c;
         }
 
         private static bool Due(double now, double deadline) => now + 0.000001 >= deadline;
@@ -278,7 +436,7 @@ namespace TSDynamicLights.Rendering
                 LightEntry light = pair.Key;
                 Slot slot = pair.Value;
                 if (light.Enabled && light.Shadows != ShadowMode.Off && now - slot.LastUsed < IdleSeconds) continue;
-                ReleaseCube(slot);
+                ReleaseSlotTextures(slot);
                 _expired.Add(light);
             }
             foreach (var light in _expired) _slots.Remove(light);
@@ -286,27 +444,92 @@ namespace TSDynamicLights.Rendering
 
         private void ClearSlots()
         {
-            foreach (var slot in _slots.Values) ReleaseCube(slot);
+            foreach (var slot in _slots.Values) ReleaseSlotTextures(slot);
             _slots.Clear();
             _expired.Clear();
         }
 
-        private static void ReleaseCube(Slot slot)
+        private static void ReleaseSlotTextures(Slot slot)
         {
             slot.Ready = false;
-            if (slot.Cube == null) return;
-            slot.Cube.Release();
-            Object.Destroy(slot.Cube);
-            slot.Cube = null;
+            slot.CapturedFaces = 0;
+            slot.PopulatedMiniatureFaces = 0;
+            slot.SlotResolution = 0;
+            if (slot.Cube != null)
+            {
+                slot.Cube.Release();
+                Object.Destroy(slot.Cube);
+                slot.Cube = null;
+            }
+            if (slot.MiniatureCube != null)
+            {
+                slot.MiniatureCube.Release();
+                Object.Destroy(slot.MiniatureCube);
+                slot.MiniatureCube = null;
+            }
         }
 
-        private bool TryEnsureCube(Slot slot, double now)
+        private void ReleaseSharedDepths()
         {
-            if (slot.Cube != null && slot.Cube.IsCreated()) return true;
-            ReleaseCube(slot);
+            foreach (var depth in _sharedDepths.Values)
+            {
+                if (depth != null)
+                {
+                    depth.Release();
+                    Object.Destroy(depth);
+                }
+            }
+            _sharedDepths.Clear();
+        }
+
+        private RenderTexture GetSharedDepth(int resolution)
+        {
+            if (_capture != null && _capture.UsesCamera) return null;
+            if (_sharedDepths.TryGetValue(resolution, out RenderTexture existing) && existing != null && existing.IsCreated())
+                return existing;
+            if (existing != null)
+            {
+                existing.Release();
+                Object.Destroy(existing);
+                _sharedDepths.Remove(resolution);
+            }
+
+            // Shared scratch cubemap with 24-bit depth per active resolution; per-light cache cubes use depth=0
+            // and receive rendered faces via fast GPU Graphics.CopyTexture.
+            var scratch = CreateCube(resolution, true, "Dynamic Lights shared capture scratch " + resolution);
+            _sharedDepths[resolution] = scratch;
+            return scratch;
+        }
+
+        private bool TryEnsureBoardCube(Slot slot, double now)
+        {
+            int desired = slot.TargetResolution > 0 ? slot.TargetResolution : _resolution;
+            if (slot.Cube != null && slot.Cube.IsCreated() && slot.SlotResolution == desired)
+                return true;
+
+            int desiredMiniRes = Mathf.Min(desired, 512);
+            if (slot.MiniatureCube != null && slot.MiniatureCube.width != desiredMiniRes)
+            {
+                slot.MiniatureCube.Release();
+                Object.Destroy(slot.MiniatureCube);
+                slot.MiniatureCube = null;
+                slot.PopulatedMiniatureFaces = 0;
+            }
+            if (slot.Cube != null)
+            {
+                slot.Cube.Release();
+                Object.Destroy(slot.Cube);
+                slot.Cube = null;
+            }
+            slot.Ready = false;
+            slot.CapturedFaces = 0;
+            slot.SlotResolution = 0;
+
             try
             {
-                slot.Cube = CreateCube();
+                bool needOwnDepth = _capture != null && _capture.UsesCamera;
+                slot.Cube = CreateCube(desired, needOwnDepth, "Dynamic Lights board shadow map");
+                slot.SlotResolution = desired;
                 slot.RetryAfter = 0f;
                 return true;
             }
@@ -322,14 +545,41 @@ namespace TSDynamicLights.Rendering
             }
         }
 
+        private RenderTexture TryEnsureMiniatureCube(Slot slot, double now)
+        {
+            int miniRes = Mathf.Min(slot.SlotResolution > 0 ? slot.SlotResolution : _resolution, 512);
+            if (slot.MiniatureCube != null && slot.MiniatureCube.IsCreated() && slot.MiniatureCube.width == miniRes)
+                return slot.MiniatureCube;
+            if (slot.MiniatureCube != null)
+            {
+                slot.MiniatureCube.Release();
+                Object.Destroy(slot.MiniatureCube);
+                slot.MiniatureCube = null;
+            }
+            try
+            {
+                bool needOwnDepth = _capture != null && _capture.UsesCamera;
+                slot.MiniatureCube = CreateCube(miniRes, needOwnDepth, "Dynamic Lights miniature shadow map");
+                return slot.MiniatureCube;
+            }
+            catch (Exception ex)
+            {
+                if (now >= _nextAllocationWarning)
+                {
+                    _log.LogWarning($"Dynamic Lights could not allocate miniature shadow map: {ex.Message}");
+                    _nextAllocationWarning = now + AllocationRetrySeconds;
+                }
+                return null;
+            }
+        }
+
         private void MiniatureChanged(Bounds bounds)
         {
             foreach (var slot in _slots.Values)
             {
                 if (slot.Ready && bounds.Intersects(slot.Influence))
                 {
-                    slot.DirtyMiniatureFaces |= CubemapFaceCommands.IntersectingFaces(bounds, slot.CaptureOrigin,
-                        slot.CapturedFaces);
+                    slot.DirtyMiniatureFaces |= CubemapFaceCommands.IntersectingFaces(bounds, slot.CaptureOrigin, 63);
                 }
             }
         }
@@ -372,14 +622,15 @@ namespace TSDynamicLights.Rendering
             _capture ??= new BoardOccluderCapture(_board, CameraController.Instance.CullingComputeShader);
         }
 
-        private RenderTexture CreateCube()
+        private static RenderTexture CreateCube(int resolution, bool withDepth, string name)
         {
-            // R holds board distance squared. G holds the miniature distance subtracted from 8192.
-            var format = SystemInfo.IsFormatSupported(GraphicsFormat.R32G32_SFloat, FormatUsage.Blend)
-                ? GraphicsFormat.R32G32_SFloat : GraphicsFormat.R32G32B32A32_SFloat;
-            var cube = new RenderTexture(_resolution, _resolution, 24, format, 0)
+            var format = SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, FormatUsage.Render) &&
+                         SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, FormatUsage.Sample)
+                ? GraphicsFormat.R32_SFloat
+                : GraphicsFormat.R32G32_SFloat;
+            var cube = new RenderTexture(resolution, resolution, withDepth ? 24 : 0, format, 0)
             {
-                name = "Dynamic Lights shadow map",
+                name = name,
                 dimension = TextureDimension.Cube,
                 filterMode = FilterMode.Point,
                 wrapMode = TextureWrapMode.Clamp,
@@ -401,7 +652,11 @@ namespace TSDynamicLights.Rendering
         public void Dispose()
         {
             if (_board != null) UseBoard(null);
-            else ClearSlots();
+            else
+            {
+                ClearSlots();
+                ReleaseSharedDepths();
+            }
             if (_cameraObject != null) Object.Destroy(_cameraObject);
             if (_occluder != null) Object.Destroy(_occluder);
             if (_floorMaterial != null) Object.Destroy(_floorMaterial);

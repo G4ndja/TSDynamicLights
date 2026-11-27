@@ -1,5 +1,10 @@
 Shader "Hidden/TSDynamicLights/Deferred"
 {
+    Properties
+    {
+        _DLShadowMap ("Board Shadow Map", Cube) = "" {}
+        _DLMiniatureShadowMap ("Miniature Shadow Map", Cube) = "" {}
+    }
     SubShader
     {
         Cull Off ZWrite Off ZTest Always
@@ -19,7 +24,8 @@ Shader "Hidden/TSDynamicLights/Deferred"
             sampler2D _CameraGBufferTexture1;
             sampler2D _CameraGBufferTexture2;
             sampler2D _DLMiniatureReceivers;
-            samplerCUBE _DLShadowMap;
+            UNITY_DECLARE_TEXCUBE(_DLShadowMap);
+            UNITY_DECLARE_TEXCUBE(_DLMiniatureShadowMap);
             float4x4 _DLInvProj;
             float4x4 _DLCameraToWorld;
             float4 _DLRect;
@@ -27,6 +33,7 @@ Shader "Hidden/TSDynamicLights/Deferred"
             float4 _DLDirectionCone;
             float4 _DLColor;
             float4 _DLShadow; // mode, inverse resolution, emitter radius, distance fade
+            float4 _DLMiniatureShadow; // miniature stepSize (2/res), populated 6-bit face mask, miniature res, 0
             float4 _DLTorchOffset; // movement from the cached shadow origin, shadow correction enabled
             float _DLReceiversActive;
 
@@ -88,10 +95,53 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 float3( 0.2930,  0.9341, 0.03303)
             };
 
-            float RawDepth(float3 direction, float miniatureCasting)
+            // Match the cubemap sampler's face axes, top-left UV origin, and Unity CubemapFace bit index.
+            void GetCubeFaceFrame(float3 dir, out float2 facePos, out float3 normal, out float3 u, out float3 v, out uint faceBit)
             {
-                float2 depths = texCUBElod(_DLShadowMap, float4(direction, 0)).rg;
-                return min(depths.r, 8192.0 - depths.g * miniatureCasting);
+                float3 magnitude = abs(dir);
+                if (magnitude.z >= max(magnitude.x, magnitude.y))
+                {
+                    float side = dir.z >= 0.0 ? 1.0 : -1.0;
+                    facePos = float2(side * dir.x, -dir.y) / magnitude.z;
+                    normal = float3(0.0, 0.0, side);
+                    u = float3(side, 0.0, 0.0);
+                    v = float3(0.0, -1.0, 0.0);
+                    faceBit = dir.z >= 0.0 ? 16u : 32u;
+                }
+                else if (magnitude.y >= magnitude.x)
+                {
+                    float side = dir.y >= 0.0 ? 1.0 : -1.0;
+                    facePos = float2(dir.x, side * dir.z) / magnitude.y;
+                    normal = float3(0.0, side, 0.0);
+                    u = float3(1.0, 0.0, 0.0);
+                    v = float3(0.0, 0.0, side);
+                    faceBit = dir.y >= 0.0 ? 4u : 8u;
+                }
+                else
+                {
+                    float side = dir.x >= 0.0 ? 1.0 : -1.0;
+                    facePos = float2(-side * dir.z, -dir.y) / magnitude.x;
+                    normal = float3(side, 0.0, 0.0);
+                    u = float3(0.0, 0.0, -side);
+                    v = float3(0.0, -1.0, 0.0);
+                    faceBit = dir.x >= 0.0 ? 1u : 2u;
+                }
+            }
+
+            float RawDepth(float3 direction, uint miniatureFaceMask)
+            {
+                float d = UNITY_SAMPLE_TEXCUBE_LOD(_DLShadowMap, direction, 0).r;
+                [branch] if (miniatureFaceMask != 0u)
+                {
+                    float3 a = abs(direction);
+                    uint bit;
+                    if (a.z >= max(a.x, a.y)) bit = direction.z >= 0.0 ? 16u : 32u;
+                    else if (a.y >= a.x) bit = direction.y >= 0.0 ? 4u : 8u;
+                    else bit = direction.x >= 0.0 ? 1u : 2u;
+                    if ((miniatureFaceMask & bit) != 0u)
+                        d = min(d, UNITY_SAMPLE_TEXCUBE_LOD(_DLMiniatureShadowMap, direction, 0).r);
+                }
+                return d;
             }
 
             float ReceiverDistance(float3 ray, float3 centralRay, float3 normal, float depth, float cosine,
@@ -105,118 +155,155 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 return depth * clamp(rawScale, 1.0 - maxDelta * 1.5, 1.0 + maxDelta);
             }
 
-            // Fast 2x2 cube-face bilinear PCF: evaluates reference depth once for the tap and
-            // feeds unnormalized cube-face vectors directly into scale-invariant texCUBElod.
-            float BilinearTapVisibility(float3 direction, float refSq, float miniatureCasting, float texel)
+            // Hardware Gather 2x2 cube-face bilinear PCF on D3D11 (1 texture op instead of 4 inside faces)
+            // with seamless 4-tap fallback on the 1-texel cube face border and non-D3D11 APIs.
+            float BilinearTapVisibility(float3 direction, float refSq, uint miniatureFaceMask, float cubeRes, float stepSize)
             {
-                float3 a = abs(direction);
-                float3 u, v;
-                if (a.x >= a.y && a.x >= a.z)
+                float2 facePos;
+                float3 normal, u, v;
+                uint faceBit;
+                GetCubeFaceFrame(direction, facePos, normal, u, v, faceBit);
+
+                float2 texelPos = (facePos * 0.5 + 0.5) * cubeRes - 0.5;
+                float2 blend = frac(texelPos);
+                float vis;
+                #if defined(SHADER_API_D3D11)
+                if (all(texelPos >= 0.0) && all(texelPos < cubeRes - 1.0))
                 {
-                    u = float3(0, 0, 1);
-                    v = float3(0, 1, 0);
-                }
-                else if (a.y >= a.z)
-                {
-                    u = float3(1, 0, 0);
-                    v = float3(0, 0, 1);
+                    float4 cmp = step(refSq, _DLShadowMap.Gather(sampler_DLShadowMap, direction));
+                    vis = lerp(lerp(cmp.w, cmp.z, blend.x), lerp(cmp.x, cmp.y, blend.x), blend.y);
                 }
                 else
+                #endif
                 {
-                    u = float3(1, 0, 0);
-                    v = float3(0, 1, 0);
+                    float2 corner = (floor(texelPos) + 0.5) * stepSize - 1.0;
+                    float3 topLeft = normal + corner.x * u + corner.y * v;
+                    float3 right = u * stepSize;
+                    float3 down = v * stepSize;
+                    float c00 = step(refSq, UNITY_SAMPLE_TEXCUBE_LOD(_DLShadowMap, topLeft, 0).r);
+                    float c10 = step(refSq, UNITY_SAMPLE_TEXCUBE_LOD(_DLShadowMap, topLeft + right, 0).r);
+                    float c01 = step(refSq, UNITY_SAMPLE_TEXCUBE_LOD(_DLShadowMap, topLeft + down, 0).r);
+                    float c11 = step(refSq, UNITY_SAMPLE_TEXCUBE_LOD(_DLShadowMap, topLeft + right + down, 0).r);
+                    vis = lerp(lerp(c00, c10, blend.x), lerp(c01, c11, blend.x), blend.y);
                 }
 
-                float3 face = direction / max(a.x, max(a.y, a.z));
-                float2 uv = float2(dot(face, u), dot(face, v));
-                float2 weight = frac((uv + 1.0) / texel - 0.5);
-                float3 tap = face - texel * (weight.x * u + weight.y * v);
-                u *= texel;
-                v *= texel;
-                float c00 = step(refSq, RawDepth(tap, miniatureCasting));
-                float c10 = step(refSq, RawDepth(tap + u, miniatureCasting));
-                float c01 = step(refSq, RawDepth(tap + v, miniatureCasting));
-                float c11 = step(refSq, RawDepth(tap + u + v, miniatureCasting));
-                return lerp(lerp(c00, c10, weight.x), lerp(c01, c11, weight.x), weight.y);
+                [branch] if ((miniatureFaceMask & faceBit) != 0u && vis > 0.0)
+                {
+                    float miniRes = _DLMiniatureShadow.z;
+                    float miniStep = _DLMiniatureShadow.x;
+                    float2 mTexel = (facePos * 0.5 + 0.5) * miniRes - 0.5;
+                    float2 mBlend = frac(mTexel);
+                    float mVis;
+                    #if defined(SHADER_API_D3D11)
+                    if (all(mTexel >= 0.0) && all(mTexel < miniRes - 1.0))
+                    {
+                        float4 mCmp = step(refSq, _DLMiniatureShadowMap.Gather(sampler_DLMiniatureShadowMap, direction));
+                        mVis = lerp(lerp(mCmp.w, mCmp.z, mBlend.x), lerp(mCmp.x, mCmp.y, mBlend.x), mBlend.y);
+                    }
+                    else
+                    #endif
+                    {
+                        float2 mCorner = (floor(mTexel) + 0.5) * miniStep - 1.0;
+                        float3 mTopLeft = normal + mCorner.x * u + mCorner.y * v;
+                        float3 mRight = u * miniStep;
+                        float3 mDown = v * miniStep;
+                        float m00 = step(refSq, UNITY_SAMPLE_TEXCUBE_LOD(_DLMiniatureShadowMap, mTopLeft, 0).r);
+                        float m10 = step(refSq, UNITY_SAMPLE_TEXCUBE_LOD(_DLMiniatureShadowMap, mTopLeft + mRight, 0).r);
+                        float m01 = step(refSq, UNITY_SAMPLE_TEXCUBE_LOD(_DLMiniatureShadowMap, mTopLeft + mDown, 0).r);
+                        float m11 = step(refSq, UNITY_SAMPLE_TEXCUBE_LOD(_DLMiniatureShadowMap, mTopLeft + mRight + mDown, 0).r);
+                        mVis = lerp(lerp(m00, m10, mBlend.x), lerp(m01, m11, mBlend.x), mBlend.y);
+                    }
+                    vis = min(vis, mVis);
+                }
+                return vis;
             }
 
-            float Visibility(float3 direction, float depth, float3 normal, float cosine, float miniatureCasting)
+            float Visibility(float3 direction, float depth, float3 normal, float cosine, uint miniatureFaceMask)
             {
-                [branch] if (_DLShadow.x < 0.5)
-                    return 1.0;
-                float texel = 2.0 * _DLShadow.y;
-                float bias = 0.02 + min(0.10, depth * texel) * (1.0 - cosine);
-                float threshold = max(0.0, depth - bias);
-                [branch] if (_DLShadow.x < 1.5)
-                    return step(threshold * threshold, RawDepth(direction, miniatureCasting));
-
-                float3 up = abs(direction.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0);
-                float3 tangent = normalize(cross(up, direction));
-                float3 bitangent = cross(direction, tangent);
-
-                float minRadius = 1.72 * texel;
-                float maxRadius = 8.0 * texel;
-                float maxSearch = _DLShadow.z * 1.35 * max(0.0, depth - 0.30) / (max(depth, 0.30) * 0.30);
-                float search = clamp(maxSearch * 1.12, 2.75 * texel, maxRadius * 1.12);
-                float guardRadius = 2.25 * texel;
-
-                float blockers = 0.0;
-                float blockerDepth = 0.0;
-
+                float result = 1.0;
+                [branch] if (_DLShadow.x >= 0.5)
                 {
-                    float centerDepth = RawDepth(direction, miniatureCasting);
-                    if (centerDepth < threshold * threshold)
+                    float texel = 2.0 * _DLShadow.y;
+                    float cubeRes = rcp(max(1e-5, _DLShadow.y));
+                    float bias = 0.02 + min(0.10, depth * texel) * (1.0 - cosine);
+                    float threshold = max(0.0, depth - bias);
+                    [branch] if (_DLShadow.x < 1.5)
                     {
-                        blockerDepth += sqrt(max(0.0, centerDepth));
-                        blockers += 1.0;
+                        result = step(threshold * threshold, RawDepth(direction, miniatureFaceMask));
+                    }
+                    else
+                    {
+                        float3 up = abs(direction.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0);
+                        float3 tangent = normalize(cross(up, direction));
+                        float3 bitangent = cross(direction, tangent);
+
+                        float minRadius = 1.72 * texel;
+                        float maxRadius = min(0.03125, 10.0 * texel);
+                        float maxSearch = _DLShadow.z * 1.35 * max(0.0, depth - 0.30) / (max(depth, 0.30) * 0.30);
+                        float search = clamp(maxSearch * 1.12, 2.75 * texel, maxRadius * 1.12);
+                        float guardRadius = 2.25 * texel;
+
+                        float blockers = 0.0;
+                        float blockerDepth = 0.0;
+
+                        {
+                            float centerDepth = RawDepth(direction, miniatureFaceMask);
+                            if (centerDepth < threshold * threshold)
+                            {
+                                blockerDepth += sqrt(max(0.0, centerDepth));
+                                blockers += 1.0;
+                            }
+                        }
+                        [unroll] for (int g = 0; g < 6; ++g)
+                        {
+                            float3 tap = normalize(direction + guardRadius * (HexRing[g].x * tangent + HexRing[g].y * bitangent));
+                            float radialDepth = RawDepth(tap, miniatureFaceMask);
+                            float reference = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, guardRadius) - bias);
+                            if (radialDepth < reference * reference)
+                            {
+                                blockerDepth += sqrt(max(0.0, radialDepth));
+                                blockers += 1.0;
+                            }
+                        }
+                        [unroll] for (int j = 0; j < 4; ++j)
+                        {
+                            float3 tap = normalize(direction + search * (OuterQuad[j].x * tangent + OuterQuad[j].y * bitangent));
+                            float radialDepth = RawDepth(tap, miniatureFaceMask);
+                            float reference = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, search) - bias);
+                            if (radialDepth < reference * reference)
+                            {
+                                blockerDepth += sqrt(max(0.0, radialDepth));
+                                blockers += 1.0;
+                            }
+                        }
+
+                        // ~60% of pixels are fully lit and ~35% are deep inside solid shadow (behind walls/props).
+                        // Exiting early on BOTH skips the 12-Gather filter on ~95% of the screen.
+                        [branch] if (blockers >= 11.0)
+                        {
+                            result = 0.0;
+                        }
+                        else if (blockers > 0.0)
+                        {
+                            float blocker = blockerDepth / blockers;
+                            float penumbraAngle = _DLShadow.z * 1.35 * max(0.0, depth - blocker) / (max(blocker, 0.08) * depth);
+                            float radius = min(sqrt(minRadius * minRadius + penumbraAngle * penumbraAngle), maxRadius);
+                            float subTexelBias = bias + depth * texel * (1.0 - cosine) * 0.65;
+
+                            float lightSum = 0.0;
+                            [unroll] for (int k = 0; k < 12; ++k)
+                            {
+                                float3 vogel = Vogel12[k];
+                                float stepLen = radius * length(vogel.xy);
+                                float3 tap = normalize(direction + radius * (vogel.x * tangent + vogel.y * bitangent));
+                                float refDist = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, stepLen) - subTexelBias);
+                                lightSum += vogel.z * BilinearTapVisibility(tap, refDist * refDist, miniatureFaceMask, cubeRes, texel);
+                            }
+                            result = lightSum;
+                        }
                     }
                 }
-                [unroll] for (int g = 0; g < 6; ++g)
-                {
-                    float3 tap = normalize(direction + guardRadius * (HexRing[g].x * tangent + HexRing[g].y * bitangent));
-                    float radialDepth = RawDepth(tap, miniatureCasting);
-                    float reference = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, guardRadius) - bias);
-                    if (radialDepth < reference * reference)
-                    {
-                        blockerDepth += sqrt(max(0.0, radialDepth));
-                        blockers += 1.0;
-                    }
-                }
-                [unroll] for (int j = 0; j < 4; ++j)
-                {
-                    float3 tap = normalize(direction + search * (OuterQuad[j].x * tangent + OuterQuad[j].y * bitangent));
-                    float radialDepth = RawDepth(tap, miniatureCasting);
-                    float reference = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, search) - bias);
-                    if (radialDepth < reference * reference)
-                    {
-                        blockerDepth += sqrt(max(0.0, radialDepth));
-                        blockers += 1.0;
-                    }
-                }
-
-                // ~60% of pixels are fully lit and ~35% are deep inside solid shadow (behind walls/props).
-                // Exiting early on BOTH skips the 12x4 filter on ~95% of the screen, running it only
-                // along the visible soft shadow edge ribbon.
-                [branch] if (blockers == 0.0)
-                    return 1.0;
-                [branch] if (blockers >= 11.0)
-                    return 0.0;
-
-                float blocker = blockerDepth / blockers;
-                float penumbraAngle = _DLShadow.z * 1.35 * max(0.0, depth - blocker) / (max(blocker, 0.08) * depth);
-                float radius = min(sqrt(minRadius * minRadius + penumbraAngle * penumbraAngle), maxRadius);
-                float subTexelBias = bias + depth * texel * (1.0 - cosine) * 0.65;
-
-                float lightSum = 0.0;
-                [unroll] for (int k = 0; k < 12; ++k)
-                {
-                    float3 vogel = Vogel12[k];
-                    float stepLen = radius * length(vogel.xy);
-                    float3 tap = normalize(direction + radius * (vogel.x * tangent + vogel.y * bitangent));
-                    float refDist = max(0.0, ReceiverDistance(tap, direction, normal, depth, cosine, stepLen) - subTexelBias);
-                    lightSum += vogel.z * BilinearTapVisibility(tap, refDist * refDist, miniatureCasting, texel);
-                }
-                return lightSum;
+                return result;
             }
 
             float4 LightPixel(FragmentInput input) : SV_Target
@@ -252,63 +339,55 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 float cosine = dot(surfaceNormal, -fromLight);
                 clip(cosine - 0.001);
 
-                float3 shadowRay = fromLight;
-                float shadowDistance = distance;
-                float shadowCosine = cosine;
-                [branch] if (_DLTorchOffset.w > 0.5)
-                {
-                    float3 shadowOffset = offset + _DLTorchOffset.xyz;
-                    shadowDistance = sqrt(max(1e-6, dot(shadowOffset, shadowOffset)));
-                    shadowRay = shadowOffset / shadowDistance;
-                    shadowCosine = clamp(dot(surfaceNormal, -shadowRay), 0.001, 1.0);
-                }
-                // Live miniature surfaces use scene geometry only. Their previous poses can still
-                // cast on the board, but cannot intermittently darken an already moved figure.
-                float miniatureCasting = 1.0;
-                [branch] if (_DLReceiversActive > 0.5 && _DLShadow.x > 0.5)
-                    miniatureCasting -= step(0.5, tex2D(_DLMiniatureReceivers, uv).r);
-                float shadow = lerp(Visibility(shadowRay, shadowDistance, surfaceNormal, shadowCosine, miniatureCasting),
-                    1.0, _DLShadow.w);
                 float edge = saturate(1.0 - r2 / maxRange2);
                 float falloff = edge * edge / (1.0 + r2 * 0.24);
+                float unshadowedWeight = _DLColor.a * cone * cosine * falloff;
+                clip(unshadowedWeight - 0.0006);
+
+                float shadow = 1.0;
+                [branch] if (_DLShadow.x > 0.5 && _DLShadow.w < 0.999)
+                {
+                    float3 shadowRay = fromLight;
+                    float shadowDistance = distance;
+                    float shadowCosine = cosine;
+                    [branch] if (_DLTorchOffset.w > 0.5)
+                    {
+                        float3 shadowOffset = offset + _DLTorchOffset.xyz;
+                        shadowDistance = sqrt(max(1e-6, dot(shadowOffset, shadowOffset)));
+                        shadowRay = shadowOffset / shadowDistance;
+                        shadowCosine = clamp(dot(surfaceNormal, -shadowRay), 0.001, 1.0);
+                    }
+                    // Live miniature surfaces use scene geometry only. Their previous poses can still
+                    // cast on the board, but cannot intermittently darken an already moved figure.
+                    uint miniatureFaceMask = (uint)(_DLMiniatureShadow.y + 0.5);
+                    [branch] if (miniatureFaceMask != 0u && _DLReceiversActive > 0.5)
+                    {
+                        if (tex2D(_DLMiniatureReceivers, uv).r >= 0.5)
+                            miniatureFaceMask = 0u;
+                    }
+                    shadow = lerp(Visibility(shadowRay, shadowDistance, surfaceNormal, shadowCosine, miniatureFaceMask),
+                        1.0, _DLShadow.w);
+                    clip(unshadowedWeight * shadow - 0.0003);
+                }
+
                 float3 diffuse = tex2D(_CameraGBufferTexture0, uv).rgb;
                 float4 spec = tex2D(_CameraGBufferTexture1, uv);
                 float3 view = normalize(_WorldSpaceCameraPos - world);
                 float3 halfVector = normalize(view - fromLight + 1e-5);
                 float specular = pow(saturate(dot(surfaceNormal, halfVector)), lerp(8.0, 96.0, spec.a));
-                return float4((diffuse + spec.rgb * specular) * _DLColor.rgb *
-                    (_DLColor.a * cone * cosine * falloff * shadow), 0);
+                return float4((diffuse + spec.rgb * specular) * _DLColor.rgb * (unshadowedWeight * shadow), 0);
             }
-            ENDCG
-        }
-
-        Pass
-        {
-            Name "CLEAR_MINIATURE_DEPTH"
-            ColorMask G
-            Blend Off
-
-            CGPROGRAM
-            #pragma target 4.5
-            #pragma vertex Fullscreen
-            #pragma fragment ClearMiniatures
-
-            float4 Fullscreen(uint index : SV_VertexID) : SV_POSITION
-            {
-                float2 corner = float2((index << 1) & 2, index & 2);
-                return float4(corner * 2.0 - 1.0, 0.0, 1.0);
-            }
-
-            float4 ClearMiniatures() : SV_Target { return 0; }
             ENDCG
         }
 
         Pass
         {
             Name "MINIATURE_DEPTH"
-            ColorMask G
-            Blend One One
-            BlendOp Max
+            Cull Off
+            ZWrite On
+            ZTest LEqual
+            Blend Off
+            ColorMask R
 
             CGPROGRAM
             #pragma target 4.5
@@ -332,7 +411,8 @@ Shader "Hidden/TSDynamicLights/Deferred"
 
             float4 MiniatureDepth(MiniatureInput input) : SV_Target
             {
-                return float4(0.0, 8192.0 - dot(input.fromLight, input.fromLight), 0.0, 0.0);
+                float d2 = dot(input.fromLight, input.fromLight);
+                return float4(d2, 0.0, 0.0, 0.0);
             }
             ENDCG
         }
@@ -340,8 +420,11 @@ Shader "Hidden/TSDynamicLights/Deferred"
         Pass
         {
             Name "MINIATURE_RECEIVER"
-            ColorMask R
+            Cull Off
+            ZWrite Off
+            ZTest Always
             Blend Off
+            ColorMask R
 
             CGPROGRAM
             #pragma target 4.5

@@ -4,8 +4,8 @@ using UnityEngine.Rendering;
 
 namespace TSDynamicLights.Rendering
 {
-    // Executes cubemap shadow face draws using per-light cached indirect buffers and
-    // shared floor/miniature command buffers.
+    // Executes cubemap shadow face draws into single-channel R32_SFloat targets with shared 2D depth
+    // on Direct3D 11 and lazy face-masked miniature cubemap updates.
     internal sealed class CubemapFaceCommands : IDisposable
     {
         private static readonly int MasterTransforms = Shader.PropertyToID("TS_Zone_MasterTransformBuffer");
@@ -49,75 +49,108 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        public void Render(Camera camera, Vector3 eye, float range, RenderTexture target, Mesh floor,
-            Material floorMaterial, int faceMask, CommandBuffer[] boardFaces, MiniatureCasters minis,
-            LightEntry light, Material miniatureMaterial)
+        public int Render(Camera camera, Vector3 eye, float range, RenderTexture boardTarget,
+            RenderTexture boardDepth, Mesh floor, Material floorMaterial, int faceMask,
+            CommandBuffer[] boardFaces, MiniatureCasters minis, LightEntry light, Material miniatureMaterial,
+            Func<RenderTexture> ensureMiniatureTarget, Func<int, RenderTexture> getDepthForSize)
         {
+            if (faceMask == 0) return 0;
+
             _floor.Clear();
-            if (floor != null)
+            bool hasFloor = floor != null;
+            int floorFaceMask = 63;
+            if (hasFloor)
             {
+                // The synthetic floor slab occupies y in [-1, 0]. It cannot project onto +Y when eye.y > 0.05
+                // or onto -Y when eye.y < -1.05.
+                if (eye.y > 0.05f) floorFaceMask &= ~(1 << 2);
+                else if (eye.y < -1.05f) floorFaceMask &= ~(1 << 3);
+
                 _floor.DrawMesh(floor, Matrix4x4.TRS(new Vector3(eye.x, -0.5f, eye.z), Quaternion.identity,
                     new Vector3(range * 4f, 1f, range * 4f)), floorMaterial, 0, 0);
             }
 
-            RecordMiniatures(minis, light, eye, faceMask, miniatureMaterial);
+            if (!UsesCamera)
+            {
+                RenderBoardFacesDirectly(camera, eye, boardTarget, boardDepth, faceMask, floorFaceMask, hasFloor, boardFaces);
+            }
+            else
+            {
+                for (int face = 0; face < 6; ++face)
+                {
+                    int bit = 1 << face;
+                    if ((faceMask & bit) == 0) continue;
+                    camera.transform.SetPositionAndRotation(eye, Rotations[face]);
+                    var pass = boardFaces != null ? boardFaces[face] : null;
+                    bool drawFloor = hasFloor && (floorFaceMask & bit) != 0;
+                    if (pass != null) camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, pass);
+                    try
+                    {
+                        if (drawFloor) camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor);
+                        try
+                        {
+                            if (!camera.RenderToCubemap(boardTarget, bit))
+                                throw new InvalidOperationException("Rendering the shadow cubemap face failed.");
+                        }
+                        finally
+                        {
+                            if (drawFloor) camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor);
+                        }
+                    }
+                    finally { if (pass != null) camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, pass); }
+                }
+            }
+
+            return RefreshMiniatures(camera, light, eye, faceMask, minis, miniatureMaterial,
+                ensureMiniatureTarget, getDepthForSize);
+        }
+
+        public int RefreshMiniatures(Camera camera, LightEntry light, Vector3 eye, int faceMask,
+            MiniatureCasters minis, Material material, Func<RenderTexture> ensureMiniatureTarget,
+            Func<int, RenderTexture> getDepthForSize)
+        {
+            if (faceMask == 0 || minis == null || material == null) return 0;
+            for (int face = 0; face < _miniatures.Length; ++face)
+                if ((faceMask & (1 << face)) != 0)
+                    _miniatures[face].Clear();
+
+            int populatedFaces = minis.Record(_miniatures, light, eye, faceMask, material);
+            if (populatedFaces == 0) return 0;
+
+            RenderTexture miniTarget = ensureMiniatureTarget?.Invoke();
+            if (miniTarget == null) return 0;
 
             if (!UsesCamera)
             {
-                RenderFacesDirectly(camera, eye, target, faceMask, true, boardFaces);
-                return;
+                RenderTexture miniDepth = getDepthForSize?.Invoke(miniTarget.width);
+                RenderMiniatureFacesDirectly(camera, eye, miniTarget, miniDepth, populatedFaces);
             }
-
-            for (int face = 0; face < 6; ++face)
+            else
             {
-                if ((faceMask & (1 << face)) == 0) continue;
-                camera.transform.SetPositionAndRotation(eye, Rotations[face]);
-                var pass = boardFaces != null ? boardFaces[face] : null;
-                if (pass != null) camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, pass);
-                try
+                for (int face = 0; face < 6; ++face)
                 {
-                    camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor);
+                    int bit = 1 << face;
+                    if ((populatedFaces & bit) == 0) continue;
+                    camera.transform.SetPositionAndRotation(eye, Rotations[face]);
                     camera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, _miniatures[face]);
                     try
                     {
-                        if (!camera.RenderToCubemap(target, 1 << face))
-                            throw new InvalidOperationException("Rendering the shadow cubemap face failed.");
+                        if (!camera.RenderToCubemap(miniTarget, bit))
+                            throw new InvalidOperationException("Rendering the miniature shadow face failed.");
                     }
                     finally
                     {
                         camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _miniatures[face]);
-                        camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, _floor);
                     }
                 }
-                finally { if (pass != null) camera.RemoveCommandBuffer(CameraEvent.BeforeForwardOpaque, pass); }
             }
-        }
-
-        public void RefreshMiniatures(Camera camera, RenderTexture target, LightEntry light, Vector3 eye,
-            int faceMask, MiniatureCasters minis, Material material)
-        {
-            if (faceMask == 0) return;
-            RecordMiniatures(minis, light, eye, faceMask, material);
-            RenderFacesDirectly(camera, eye, target, faceMask, false, null);
-        }
-
-        private void RecordMiniatures(MiniatureCasters minis, LightEntry light, Vector3 eye, int faceMask, Material material)
-        {
-            for (int face = 0; face < _miniatures.Length; ++face)
-            {
-                if ((faceMask & (1 << face)) == 0) continue;
-                var commands = _miniatures[face];
-                commands.Clear();
-                // Clear the old silhouette even when the new face contains no meshes.
-                if (material != null)
-                    commands.DrawProcedural(Matrix4x4.identity, material, 1, MeshTopology.Triangles, 3);
-            }
-            if (material != null) minis?.Record(_miniatures, light, eye, faceMask, material);
+            return populatedFaces;
         }
 
         internal static int IntersectingFaces(Bounds bounds, Vector3 eye, int faceMask)
         {
-            const float seamPadding = 0.002f;
+            // Pad across cube-face borders so 2x2 Gather taps near seams always find adjacent miniature faces.
+            const float seamPadding = 0.015f;
             Vector3 center = bounds.center - eye;
             Vector3 extents = bounds.extents;
             Vector3 nearest = new Vector3(
@@ -138,9 +171,51 @@ namespace TSDynamicLights.Rendering
             return intersecting & faceMask;
         }
 
-        private void RenderFacesDirectly(Camera camera, Vector3 eye, RenderTexture target, int faceMask,
-            bool renderBoard, CommandBuffer[] boardFaces)
+        private void RenderBoardFacesDirectly(Camera camera, Vector3 eye, RenderTexture target,
+            RenderTexture scratchCube, int faceMask, int floorFaceMask, bool hasFloor, CommandBuffer[] boardFaces)
         {
+            RenderTexture renderDest = scratchCube != null ? scratchCube : target;
+            var projection = Matrix4x4.Perspective(90f, 1f, camera.nearClipPlane, camera.farClipPlane);
+            var previousTarget = RenderTexture.active;
+            var previousPosition = Shader.GetGlobalVector(CameraPosition);
+            bool previousCulling = GL.invertCulling;
+            GL.PushMatrix();
+            try
+            {
+                GL.invertCulling = true;
+                Shader.SetGlobalVector(CameraPosition, eye);
+                for (int face = 0; face < 6; ++face)
+                {
+                    int bit = 1 << face;
+                    if ((faceMask & bit) == 0) continue;
+                    Graphics.SetRenderTarget(renderDest, 0, (CubemapFace)face);
+                    GL.Clear(true, true, camera.backgroundColor);
+
+                    var view = Matrix4x4.identity;
+                    view.SetRow(0, ViewRow(Right[face], eye));
+                    view.SetRow(1, ViewRow(Up[face], eye));
+                    view.SetRow(2, ViewRow(Back[face], eye));
+                    GL.modelview = view;
+                    GL.LoadProjectionMatrix(projection);
+                    if (boardFaces != null) Graphics.ExecuteCommandBuffer(boardFaces[face]);
+                    if (hasFloor && (floorFaceMask & bit) != 0) Graphics.ExecuteCommandBuffer(_floor);
+                    if (scratchCube != null && !ReferenceEquals(scratchCube, target))
+                        Graphics.CopyTexture(scratchCube, face, 0, target, face, 0);
+                }
+            }
+            finally
+            {
+                GL.invertCulling = previousCulling;
+                GL.PopMatrix();
+                RenderTexture.active = previousTarget;
+                Shader.SetGlobalVector(CameraPosition, previousPosition);
+            }
+        }
+
+        private void RenderMiniatureFacesDirectly(Camera camera, Vector3 eye, RenderTexture target,
+            RenderTexture scratchCube, int faceMask)
+        {
+            RenderTexture renderDest = scratchCube != null ? scratchCube : target;
             var projection = Matrix4x4.Perspective(90f, 1f, camera.nearClipPlane, camera.farClipPlane);
             var previousTarget = RenderTexture.active;
             var previousPosition = Shader.GetGlobalVector(CameraPosition);
@@ -153,8 +228,8 @@ namespace TSDynamicLights.Rendering
                 for (int face = 0; face < 6; ++face)
                 {
                     if ((faceMask & (1 << face)) == 0) continue;
-                    Graphics.SetRenderTarget(target, 0, (CubemapFace)face);
-                    if (renderBoard) GL.Clear(true, true, camera.backgroundColor);
+                    Graphics.SetRenderTarget(renderDest, 0, (CubemapFace)face);
+                    GL.Clear(true, true, camera.backgroundColor);
 
                     var view = Matrix4x4.identity;
                     view.SetRow(0, ViewRow(Right[face], eye));
@@ -162,12 +237,9 @@ namespace TSDynamicLights.Rendering
                     view.SetRow(2, ViewRow(Back[face], eye));
                     GL.modelview = view;
                     GL.LoadProjectionMatrix(projection);
-                    if (renderBoard)
-                    {
-                        if (boardFaces != null) Graphics.ExecuteCommandBuffer(boardFaces[face]);
-                        Graphics.ExecuteCommandBuffer(_floor);
-                    }
                     Graphics.ExecuteCommandBuffer(_miniatures[face]);
+                    if (scratchCube != null && !ReferenceEquals(scratchCube, target))
+                        Graphics.CopyTexture(scratchCube, face, 0, target, face, 0);
                 }
             }
             finally

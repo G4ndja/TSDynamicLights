@@ -139,6 +139,14 @@ namespace TSDynamicLights
         {
             Vector3.right, Vector3.left, Vector3.up, Vector3.down, Vector3.forward, Vector3.back
         };
+        private static readonly Vector3[] FaceTangentU =
+        {
+            Vector3.back, Vector3.forward, Vector3.right, Vector3.right, Vector3.right, Vector3.left
+        };
+        private static readonly Vector3[] FaceTangentV =
+        {
+            Vector3.down, Vector3.down, Vector3.forward, Vector3.back, Vector3.down, Vector3.down
+        };
 
         public static bool TryVisibleBounds(LightEntry light, Vector3 cameraPosition, Plane[] planes,
             float lightDistance, out Bounds bounds, out float distance)
@@ -199,6 +207,94 @@ namespace TSDynamicLights
                 if (Vector3.Dot(light.Direction, FaceAxes[face]) >= limit)
                     mask |= 1 << face;
             return mask;
+        }
+
+        // Exact 5-vertex convex pyramid vs camera frustum cull: any cubemap face pyramid (padded for
+        // PCSS kernel + torch sway) lying completely outside a frustum plane can never be sampled on screen.
+        public static int VisibleShadowFaces(Plane[] cameraPlanes, LightEntry light, Vector3 origin)
+        {
+            int mask = ShadowFaces(light);
+            if (cameraPlanes == null || cameraPlanes.Length < 6) return mask;
+
+            const float kernelTangent = 1.14f;
+            float reach = light.Range + (light.IsTorch ? TorchFlicker.MotionRadius * 2f + 0.06f : 0.06f);
+            for (int face = 0; face < 6; ++face)
+            {
+                int bit = 1 << face;
+                if ((mask & bit) == 0) continue;
+
+                Vector3 axis = FaceAxes[face] * reach;
+                Vector3 u = FaceTangentU[face] * (reach * kernelTangent);
+                Vector3 v = FaceTangentV[face] * (reach * kernelTangent);
+                Vector3 c0 = origin + axis - u - v;
+                Vector3 c1 = origin + axis + u - v;
+                Vector3 c2 = origin + axis - u + v;
+                Vector3 c3 = origin + axis + u + v;
+
+                bool culled = false;
+                for (int p = 0; p < 6; ++p)
+                {
+                    Plane plane = cameraPlanes[p];
+                    if (plane.GetDistanceToPoint(origin) < 0f &&
+                        plane.GetDistanceToPoint(c0) < 0f &&
+                        plane.GetDistanceToPoint(c1) < 0f &&
+                        plane.GetDistanceToPoint(c2) < 0f &&
+                        plane.GetDistanceToPoint(c3) < 0f)
+                    {
+                        culled = true;
+                        break;
+                    }
+                }
+                if (culled) mask &= ~bit;
+            }
+            return mask;
+        }
+
+        // Nyquist screen-footprint cubemap sizing with hysteresis: full 1024/2048 for large or zoomed-in
+        // lights, while avoiding 2048x2048x6 oversampling on small distant lights spanning a few hundred pixels.
+        public static int SelectShadowResolution(LightEntry light, Camera camera, Vector4 viewportRect,
+            int maxResolution, int currentResolution, bool allowDowngrade)
+        {
+            if (maxResolution <= 256 || camera == null) return Mathf.Max(256, maxResolution);
+
+            bool fullViewport = (viewportRect.x <= 0.002f && viewportRect.z >= 0.998f) ||
+                                (viewportRect.y <= 0.002f && viewportRect.w >= 0.998f);
+            if (fullViewport) return maxResolution;
+
+            float spanX = (viewportRect.z - viewportRect.x) * camera.scaledPixelWidth;
+            float spanY = (viewportRect.w - viewportRect.y) * camera.scaledPixelHeight;
+            float rectPixels = Mathf.Max(spanX, spanY);
+
+            float desiredTexels;
+            if (light.Kind == LightKind.Spot)
+            {
+                float halfTan = Mathf.Clamp(Mathf.Tan(light.Angle * 0.5f * Mathf.Deg2Rad), 0.25f, 1.2f);
+                desiredTexels = rectPixels * 0.95f / halfTan;
+            }
+            else
+            {
+                desiredTexels = rectPixels * 0.85f;
+            }
+
+            int floorRes = rectPixels >= 180f ? Mathf.Min(512, maxResolution) : 256;
+            if (currentResolution > 0 && currentResolution <= maxResolution)
+            {
+                if (desiredTexels > currentResolution * 1.12f)
+                    return Mathf.Min(maxResolution, NextPowerOfTwo(Mathf.CeilToInt(desiredTexels)));
+                if (allowDowngrade && desiredTexels < currentResolution * 0.42f)
+                    return Mathf.Clamp(NextPowerOfTwo(Mathf.CeilToInt(desiredTexels)), floorRes, maxResolution);
+                return Mathf.Max(floorRes, currentResolution);
+            }
+
+            return Mathf.Clamp(NextPowerOfTwo(Mathf.CeilToInt(desiredTexels)), floorRes, maxResolution);
+        }
+
+        private static int NextPowerOfTwo(int value)
+        {
+            if (value <= 256) return 256;
+            if (value <= 512) return 512;
+            if (value <= 1024) return 1024;
+            return 2048;
         }
 
         public static bool TryViewportBounds(Camera camera, Bounds bounds, out Vector4 rect)

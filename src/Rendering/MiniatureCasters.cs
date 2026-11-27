@@ -222,8 +222,13 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        public void Record(CommandBuffer[] faces, LightEntry light, Vector3 position, int faceMask, Material material)
+        public const int PassMiniatureDepth = 1;
+        public const int PassMiniatureReceiver = 2;
+
+        public int Record(CommandBuffer[] faces, LightEntry light, Vector3 position, int faceMask, Material material)
         {
+            if (faceMask == 0 || material == null) return 0;
+            int populatedFaces = 0;
             Bounds influence = LightVolume.Bounds(light, position);
             float rangeSq = light.Range * light.Range;
             foreach (var caster in _casters.Values)
@@ -263,15 +268,18 @@ namespace TSDynamicLights.Rendering
 
                     if (mesh == null) continue;
                     int count = mesh.subMeshCount;
+                    if (count <= 0) continue;
                     Matrix4x4 pose = renderer.localToWorldMatrix;
+                    populatedFaces |= visibleFaces;
                     for (int face = 0; face < faces.Length; ++face)
                     {
                         if ((visibleFaces & (1 << face)) == 0) continue;
                         for (int submesh = 0; submesh < count; ++submesh)
-                            faces[face].DrawMesh(mesh, pose, material, submesh, 2);
+                            faces[face].DrawMesh(mesh, pose, material, submesh, PassMiniatureDepth);
                     }
                 }
             }
+            return populatedFaces;
         }
 
         public bool CollectReceivers(Plane[] planes, IReadOnlyList<LightCoverage> lights)
@@ -300,7 +308,7 @@ namespace TSDynamicLights.Rendering
         {
             foreach (var (renderer, submeshes) in _receivers)
                 for (int submesh = 0; submesh < submeshes; ++submesh)
-                    commands.DrawRenderer(renderer, material, submesh, 3);
+                    commands.DrawRenderer(renderer, material, submesh, PassMiniatureReceiver);
         }
 
         private static bool IntersectsLight(Bounds bounds, IReadOnlyList<LightCoverage> lights)

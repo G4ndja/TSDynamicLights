@@ -10,3 +10,5 @@ unity_shader_builder/UserSettings/
 *.csproj.user
 unity_shader_builder/lights-bundle.log
 unity_shader_builder/verify-gpu.log
+
+*.log

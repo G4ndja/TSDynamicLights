@@ -122,17 +122,19 @@ namespace TSDynamicLights.Rendering
                     plan.LayoutDirty = true;
         }
 
-        public void RefreshMiniatures(Camera camera, RenderTexture target, LightEntry light, Vector3 eye,
-            int faceMask, MiniatureCasters minis, Material material) =>
-            _draw.RefreshMiniatures(camera, target, light, eye, faceMask, minis, material);
+        public int RefreshMiniatures(Camera camera, LightEntry light, Vector3 eye, int faceMask,
+            MiniatureCasters minis, Material material, Func<RenderTexture> ensureMiniatureTarget,
+            Func<int, RenderTexture> getDepthForSize) =>
+            _draw.RefreshMiniatures(camera, light, eye, faceMask, minis, material, ensureMiniatureTarget, getDepthForSize);
 
-        public void Capture(BoardPresentation board, Camera camera, LightEntry light, Vector3 eye,
-            RenderTexture target, Material occluder, Mesh floor, Material floorMaterial,
-            MiniatureCasters minis, Material miniatureMaterial)
+        public int Capture(BoardPresentation board, Camera camera, LightEntry light, Vector3 eye, int faceMask,
+            RenderTexture target, RenderTexture sharedDepth, Material occluder, Mesh floor, Material floorMaterial,
+            MiniatureCasters minis, Material miniatureMaterial, Func<RenderTexture> ensureMiniatureTarget,
+            Func<int, RenderTexture> getDepthForSize)
         {
             PrunePlans();
+            if (faceMask == 0) return 0;
             float range = light.Range;
-            int faces = LightVolume.ShadowFaces(light);
             int meshCount = PlaceableManager.AssetMeshRendererCount;
             if (meshCount > _counts.Length) _counts = new int[(meshCount + 63) / 64 * 64];
             Array.Clear(_counts, 0, meshCount);
@@ -157,8 +159,8 @@ namespace TSDynamicLights.Rendering
             }
             if (total == 0)
             {
-                _draw.Render(camera, eye, range, target, floor, floorMaterial, faces, null, minis, light, miniatureMaterial);
-                return;
+                return _draw.Render(camera, eye, range, target, sharedDepth, floor, floorMaterial, faceMask, null,
+                    minis, light, miniatureMaterial, ensureMiniatureTarget, getDepthForSize);
             }
 
             var plan = GetOrCreatePlan(light);
@@ -177,7 +179,8 @@ namespace TSDynamicLights.Rendering
             _cull.SetVector(EyePosition, new Vector4(eye.x, eye.y, eye.z, 1f));
             _cull.SetInt(FaceStride, total);
             foreach (var zone in _visible) zone.Cull(_kernel, _cull, null);
-            _draw.Render(camera, eye, range, target, floor, floorMaterial, faces, plan.Faces, minis, light, miniatureMaterial);
+            return _draw.Render(camera, eye, range, target, sharedDepth, floor, floorMaterial, faceMask, plan.Faces,
+                minis, light, miniatureMaterial, ensureMiniatureTarget, getDepthForSize);
         }
 
         private LightPlan GetOrCreatePlan(LightEntry light)

@@ -17,7 +17,7 @@ namespace TSDynamicLights
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
         public const string PluginName = "TSDynamicLights";
-        public const string Version = "0.2.2";
+        public const string Version = "0.2.3";
         private ConfigEntry<KeyCode> _menuKey;
         private ConfigEntry<int> _shadowRefreshRate;
         private ConfigEntry<int> _shadowResolution;
