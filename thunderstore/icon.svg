@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#19354d"/>
+      <stop offset="100%" stop-color="#0b1622"/>
+    </linearGradient>
+    <radialGradient id="ambientGlow" cx="50%" cy="54%" r="46%">
+      <stop offset="0%" stop-color="#ffcf70" stop-opacity="0.45"/>
+      <stop offset="45%" stop-color="#f39c38" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#f39c38" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glassGlow" cx="50%" cy="55%" r="55%">
+      <stop offset="0%" stop-color="#fff8dc"/>
+      <stop offset="35%" stop-color="#ffe08a"/>
+      <stop offset="72%" stop-color="#f39c38"/>
+      <stop offset="100%" stop-color="#b84d14"/>
+    </radialGradient>
+    <linearGradient id="metalLight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ebf6ff"/>
+      <stop offset="100%" stop-color="#a8cde6"/>
+    </linearGradient>
+    <linearGradient id="metalMid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#cfe8fa"/>
+      <stop offset="100%" stop-color="#7caed1"/>
+    </linearGradient>
+    <linearGradient id="rayLeft" x1="1" y1="0.5" x2="0" y2="0.5">
+      <stop offset="0%" stop-color="#ffe29a" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#f39c38" stop-opacity="0.1"/>
+    </linearGradient>
+    <linearGradient id="rayRight" x1="0" y1="0.5" x2="1" y2="0.5">
+      <stop offset="0%" stop-color="#ffe29a" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#f39c38" stop-opacity="0.1"/>
+    </linearGradient>
+    <linearGradient id="flameGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="45%" stop-color="#fff1b8"/>
+      <stop offset="100%" stop-color="#ffae34"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Midnight-slate suite background -->
+  <rect width="256" height="256" fill="url(#bg)"/>
+
+  <!-- Warm radial aura cast by the lantern -->
+  <circle cx="128" cy="138" r="116" fill="url(#ambientGlow)"/>
+
+  <!-- Crisp geometric light rays (left & right) -->
+  <g stroke-linecap="round">
+    <!-- Left rays -->
+    <polygon points="72,110 24,90 28,104 72,120" fill="url(#rayLeft)" opacity="0.88"/>
+    <polygon points="70,132 16,130 16,144 70,142" fill="url(#rayLeft)" opacity="0.95"/>
+    <polygon points="72,154 28,170 24,184 72,164" fill="url(#rayLeft)" opacity="0.85"/>
+    <!-- Right rays -->
+    <polygon points="184,110 232,90 228,104 184,120" fill="url(#rayRight)" opacity="0.88"/>
+    <polygon points="186,132 240,130 240,144 186,142" fill="url(#rayRight)" opacity="0.95"/>
+    <polygon points="184,154 228,170 232,184 184,164" fill="url(#rayRight)" opacity="0.85"/>
+  </g>
+
+  <!-- Lantern hanging ring -->
+  <circle cx="128" cy="36" r="14" fill="none" stroke="url(#metalLight)" stroke-width="7"/>
+
+  <!-- Lantern crown / roof hood -->
+  <path d="M 118 48 L 138 48 L 146 60 L 110 60 Z" fill="url(#metalMid)" stroke="#0c1926" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M 76 88 L 106 60 L 150 60 L 180 88 Z" fill="url(#metalLight)" stroke="#0c1926" stroke-width="4" stroke-linejoin="round"/>
+
+  <!-- Glowing glass chamber -->
+  <polygon points="82,94 174,94 164,186 92,186" fill="url(#glassGlow)" stroke="#0c1926" stroke-width="4" stroke-linejoin="round"/>
+
+  <!-- Inner glowing flame / point-light core -->
+  <path d="M 128 110 C 139 126, 146 138, 146 151 C 146 162, 138 171, 128 171 C 118 171, 110 162, 110 151 C 110 138, 117 126, 128 110 Z" fill="url(#flameGrad)"/>
+  <ellipse cx="128" cy="153" rx="8" ry="11" fill="#ffffff" opacity="0.9"/>
+
+  <!-- Lantern cage vertical struts (crisp metallic framing over glass) -->
+  <line x1="101" y1="94" x2="106" y2="186" stroke="#0c1926" stroke-width="7.5" stroke-linecap="butt"/>
+  <line x1="101" y1="94" x2="106" y2="186" stroke="url(#metalMid)" stroke-width="3.5" stroke-linecap="butt"/>
+  <line x1="155" y1="94" x2="150" y2="186" stroke="#0c1926" stroke-width="7.5" stroke-linecap="butt"/>
+  <line x1="155" y1="94" x2="150" y2="186" stroke="url(#metalMid)" stroke-width="3.5" stroke-linecap="butt"/>
+
+  <!-- Side outer pillars with crisp dark outline -->
+  <line x1="82" y1="94" x2="92" y2="186" stroke="#0c1926" stroke-width="11" stroke-linecap="butt"/>
+  <line x1="82" y1="94" x2="92" y2="186" stroke="url(#metalLight)" stroke-width="6.5" stroke-linecap="butt"/>
+  <line x1="174" y1="94" x2="164" y2="186" stroke="#0c1926" stroke-width="11" stroke-linecap="butt"/>
+  <line x1="174" y1="94" x2="164" y2="186" stroke="url(#metalLight)" stroke-width="6.5" stroke-linecap="butt"/>
+
+  <!-- Top & bottom rims layered cleanly over the pillars -->
+  <rect x="68" y="84" width="120" height="12" rx="6" fill="url(#metalMid)" stroke="#0c1926" stroke-width="3.5"/>
+  <rect x="76" y="184" width="104" height="12" rx="6" fill="url(#metalLight)" stroke="#0c1926" stroke-width="3.5"/>
+  <path d="M 88 196 L 168 196 L 178 214 L 78 214 Z" fill="url(#metalMid)" stroke="#0c1926" stroke-width="4" stroke-linejoin="round"/>
+  <rect x="72" y="212" width="112" height="11" rx="5.5" fill="url(#metalLight)" stroke="#0c1926" stroke-width="3.5"/>
+</svg>

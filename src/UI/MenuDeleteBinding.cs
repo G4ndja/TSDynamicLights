@@ -61,8 +61,18 @@ namespace TSDynamicLights
         }
 
         // Prevent TaleSpire's exit menu from opening on the same Esc press that closes the light window
-        // (e.g. for players or when the asset drawer prevents claiming LightPlacementTool).
-        private static bool AllowEscapeMenu() => _suppressEscape?.Invoke() != true;
+        // (e.g. for players or when the asset drawer prevents claiming LightPlacementTool),
+        // without blocking Esc when TaleSpire's own main menu or settings overlay is already open.
+        private static bool AllowEscapeMenu()
+        {
+            try
+            {
+                if (GUIManager.HasInstance && GUIManager.MainMenuIsOpen) return true;
+                if (GameSettings.IsOpen) return true;
+            }
+            catch { }
+            return _suppressEscape?.Invoke() != true;
+        }
 
         public void Dispose()
         {

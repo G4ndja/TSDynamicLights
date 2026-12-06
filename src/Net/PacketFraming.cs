@@ -256,6 +256,7 @@ namespace TSDynamicLights.Net
         }
 
         private readonly Dictionary<TransferKey, PendingTransfer> _pending = new Dictionary<TransferKey, PendingTransfer>();
+        private readonly List<TransferKey> _pruneScratch = new List<TransferKey>();
 
         public int PendingCount => _pending.Count;
 
@@ -269,17 +270,17 @@ namespace TSDynamicLights.Net
             if (_pending.Count == 0)
                 return 0;
 
-            var toRemove = new List<TransferKey>();
+            _pruneScratch.Clear();
             foreach (var kv in _pending)
             {
                 if (nowUtcMs - kv.Value.LastUpdatedUtcMs >= timeoutMs)
-                    toRemove.Add(kv.Key);
+                    _pruneScratch.Add(kv.Key);
             }
 
-            for (int i = 0; i < toRemove.Count; i++)
-                _pending.Remove(toRemove[i]);
+            for (int i = 0; i < _pruneScratch.Count; i++)
+                _pending.Remove(_pruneScratch[i]);
 
-            return toRemove.Count;
+            return _pruneScratch.Count;
         }
 
         public bool TryPushChunk(int senderActorId, byte[] packet, long nowUtcMs, out ReassembledMessage completed)

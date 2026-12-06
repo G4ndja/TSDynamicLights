@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Security;
 using BepInEx.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Serialization;
@@ -62,7 +63,8 @@ namespace TSDynamicLights
         {
             string path = id == Guid.Empty ? null : Path.Combine(_directory, id.ToString("N") + ".json");
             if (path == _path) return true;
-            if ((_dirty && Error != null && Time.unscaledTime < _saveAt) || !Flush()) return false;
+            if (_dirty && !Flush())
+                _log.LogWarning($"Lights: could not save previous board before switching ({_path}); proceeding to new board.");
 
             _path = path;
             _document = new Document();
@@ -81,12 +83,12 @@ namespace TSDynamicLights
                 _document = document;
                 return true;
             }
-            catch (Exception ex) when (ex is IOException || ex is JsonException || ex is UnauthorizedAccessException)
+            catch (Exception ex) when (IsIoOrFormatError(ex))
             {
                 // Keep _path bound in read-only error state so we neither re-log every frame
                 // nor risk overwriting the unreadable/corrupted file on disk.
                 _loadFailed = true;
-                Error = "Не удалось прочитать светильники этой доски (файл защищён от перезаписи).";
+                Error = "Could not read lights for this board (file protected from overwrite).";
                 _log.LogWarning($"Lights: {path}: {ex.Message}");
                 return true;
             }
@@ -175,13 +177,18 @@ namespace TSDynamicLights
                 Error = null;
                 return true;
             }
-            catch (Exception ex) when (ex is IOException || ex is JsonException || ex is UnauthorizedAccessException)
+            catch (Exception ex) when (IsIoOrFormatError(ex))
             {
                 _saveAt = Time.unscaledTime + 5f;
-                Error = "Файл светильников пока не сохранился.";
+                Error = "Lights file could not be saved yet.";
                 _log.LogWarning($"Could not save lights: {ex.Message}");
                 return false;
             }
         }
+
+        private static bool IsIoOrFormatError(Exception ex) =>
+            ex is IOException || ex is JsonException || ex is UnauthorizedAccessException ||
+            ex is NotSupportedException || ex is ArgumentException || ex is FormatException ||
+            ex is SecurityException;
     }
 }

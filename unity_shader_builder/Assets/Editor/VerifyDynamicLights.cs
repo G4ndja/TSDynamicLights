@@ -333,8 +333,7 @@ public static class VerifyDynamicLights
         {
             commands.Clear();
             commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            commands.SetGlobalMatrix("_DLInvProj", GL.GetGPUProjectionMatrix(camera.projectionMatrix, false).inverse);
-            commands.SetGlobalMatrix("_DLCameraToWorld", camera.cameraToWorldMatrix);
+            commands.SetGlobalMatrix("_DLInvViewProj", camera.cameraToWorldMatrix * GL.GetGPUProjectionMatrix(camera.projectionMatrix, false).inverse);
             properties.SetVector("_DLRect", new Vector4(0f, 0f, 1f, 1f));
             properties.SetVector("_DLPositionRange", new Vector4(pos.x, pos.y, pos.z, range));
             properties.SetVector("_DLDirectionCone", new Vector4(dir.x, dir.y, dir.z, cone));
@@ -429,8 +428,7 @@ public static class VerifyDynamicLights
 
                     commands.Clear();
                     commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-                    commands.SetGlobalMatrix("_DLInvProj", GL.GetGPUProjectionMatrix(camera.projectionMatrix, false).inverse);
-                    commands.SetGlobalMatrix("_DLCameraToWorld", camera.cameraToWorldMatrix);
+                    commands.SetGlobalMatrix("_DLInvViewProj", camera.cameraToWorldMatrix * GL.GetGPUProjectionMatrix(camera.projectionMatrix, false).inverse);
                     for (int i = 0; i < 7; ++i)
                     {
                         var block = new MaterialPropertyBlock();

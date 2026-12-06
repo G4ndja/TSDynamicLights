@@ -149,10 +149,14 @@ namespace TSDynamicLights.Rendering
 
         internal static int IntersectingFaces(Bounds bounds, Vector3 eye, int faceMask)
         {
-            // Pad across cube-face borders so 2x2 Gather taps near seams always find adjacent miniature faces.
-            const float seamPadding = 0.015f;
+            // Scale seam padding with distance (~1 texel on 512 miniature cube) so 2x2 Gather taps
+            // near face borders always find adjacent miniature faces even on distant lights.
             Vector3 center = bounds.center - eye;
             Vector3 extents = bounds.extents;
+            float maxCoord = Mathf.Max(
+                Mathf.Abs(center.x) + extents.x,
+                Mathf.Max(Mathf.Abs(center.y) + extents.y, Mathf.Abs(center.z) + extents.z));
+            float seamPadding = Mathf.Max(0.015f, maxCoord * (2f / 512f));
             Vector3 nearest = new Vector3(
                 Mathf.Max(0f, Mathf.Abs(center.x) - extents.x),
                 Mathf.Max(0f, Mathf.Abs(center.y) - extents.y),

@@ -122,6 +122,22 @@ namespace TSDynamicLights.Rendering
                     plan.LayoutDirty = true;
         }
 
+        public void Release(LightEntry light)
+        {
+            if (light == null) return;
+            if (_plans.TryGetValue(light, out var plan))
+            {
+                plan.Dispose();
+                _plans.Remove(light);
+            }
+        }
+
+        public void Clear()
+        {
+            foreach (var plan in _plans.Values) plan.Dispose();
+            _plans.Clear();
+        }
+
         public int RefreshMiniatures(Camera camera, LightEntry light, Vector3 eye, int faceMask,
             MiniatureCasters minis, Material material, Func<RenderTexture> ensureMiniatureTarget,
             Func<int, RenderTexture> getDepthForSize) =>
@@ -139,14 +155,18 @@ namespace TSDynamicLights.Rendering
             if (meshCount > _counts.Length) _counts = new int[(meshCount + 63) / 64 * 64];
             Array.Clear(_counts, 0, meshCount);
             _visible.Clear();
-            var bounds = LightVolume.Bounds(light, eye);
+            var bounds = LightVolume.Bounds(light, light.Position);
+            float pad = light.IsTorch ? 2f * TorchFlicker.MotionRadius : 0f;
+            if (pad > 0f) bounds.Expand(2f * pad);
+            float cullRadius = range + pad;
+            float cullRadiusSq = cullRadius * cullRadius;
             var zones = _zones.GetBufferUnsafe(out int length);
             int total = 0;
             for (int z = 0; z < length; ++z)
             {
                 var zone = zones[z];
                 Bounds zoneBounds = zone.ZoneBoundsWithOverlap;
-                if (!bounds.Intersects(zoneBounds) || zoneBounds.SqrDistance(eye) > range * range) continue;
+                if (!bounds.Intersects(zoneBounds) || zoneBounds.SqrDistance(light.Position) > cullRadiusSq) continue;
                 var batches = zone.TsBatches;
                 for (int b = 0; b < batches.Length; ++b)
                 {
@@ -166,7 +186,7 @@ namespace TSDynamicLights.Rendering
             var plan = GetOrCreatePlan(light);
             plan.LastBounds = bounds;
             plan.EnsureCatalog(meshCount);
-            plan.EnsureTransforms(checked(2 * 6 * total));
+            plan.EnsureTransforms(checked(6 * total));
             if (plan.LayoutDirty || plan.CountsChanged(_counts, meshCount))
                 RecordLayout(plan, meshCount, total, occluder);
 

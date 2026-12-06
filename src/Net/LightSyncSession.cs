@@ -11,6 +11,7 @@ namespace TSDynamicLights.Net
     {
         private const byte Request = 1, Snapshot = 2;
         private const int SnapshotHeader = 24;
+        private const float CoGmProbeSeconds = 3.5f;
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
 
         private readonly BoardLightStore _store;
@@ -19,9 +20,12 @@ namespace TSDynamicLights.Net
         private readonly HashSet<int> _requests = new HashSet<int>();
         private readonly HashSet<int> _gmActors = new HashSet<int>();
         private Guid _board;
+        private byte[] _boardBytes = Array.Empty<byte>();
         private int _localActor;
         private bool _localGm;
         private int _confirmedRemotePublisher;
+        private bool _probingLowerGm;
+        private float _probeUntil;
         private ulong _observedEdit, _publishedRevision, _receivedRevision;
         private uint _transfer;
         private List<LightEntry> _remote;
@@ -31,9 +35,10 @@ namespace TSDynamicLights.Net
         private List<byte[]> _outbound;
         private int _target, _chunk;
 
-        public bool IsPublisher => _board != Guid.Empty && _localActor > 0 && _localGm && _confirmedRemotePublisher == 0;
+        public bool IsPublisher => _board != Guid.Empty && _localActor > 0 && _localGm &&
+            _confirmedRemotePublisher == 0 && !_probingLowerGm;
         public bool Following => _board != Guid.Empty && _localActor > 0 &&
-            (!_localGm ? _gmActors.Count > 0 : _confirmedRemotePublisher != 0);
+            (!_localGm ? _gmActors.Count > 0 : (_confirmedRemotePublisher != 0 || _probingLowerGm));
         public IReadOnlyList<LightEntry> Remote => _remote;
 
         public LightSyncSession(BoardLightStore store, ManualLogSource log)
@@ -48,22 +53,47 @@ namespace TSDynamicLights.Net
             bool wasPublisher = IsPublisher;
             bool wasFollowing = Following;
             int prevPublisher = _confirmedRemotePublisher;
+            bool hadLowerGm = HasLowerRemoteGm(_localActor);
 
             _gmActors.Clear();
             if (gmActors != null)
                 foreach (int actor in gmActors)
                     if (actor > 0) _gmActors.Add(actor);
 
-            if (boardOrActorChanged || _confirmedRemotePublisher != 0 &&
-                (!_gmActors.Contains(_confirmedRemotePublisher) || (localGm && localActor < _confirmedRemotePublisher)))
+            if (boardOrActorChanged || (_confirmedRemotePublisher != 0 &&
+                (!_gmActors.Contains(_confirmedRemotePublisher) || (localGm && localActor < _confirmedRemotePublisher))))
             {
                 _confirmedRemotePublisher = 0;
             }
 
             bool sameBoard = board != Guid.Empty && !boardOrActorChanged;
+            if (_board != board)
+                _boardBytes = board != Guid.Empty ? board.ToByteArray() : Array.Empty<byte>();
             _board = board;
             _localActor = localActor;
             _localGm = localGm;
+
+            bool hasLowerGm = localGm && HasLowerRemoteGm(localActor);
+            if (!hasLowerGm || _confirmedRemotePublisher != 0)
+            {
+                _probingLowerGm = false;
+                _probeUntil = 0f;
+            }
+            else if (boardOrActorChanged || (!wasPublisher && !wasFollowing) || (!hadLowerGm && hasLowerGm))
+            {
+                // Probe lower-ID co-GMs first so a joining co-GM yields cleanly instead of split-brain broadcasting.
+                _probingLowerGm = true;
+                _probeUntil = 0f;
+            }
+
+            // If a non-GM follower sees a lower-ID GM join than the current confirmed publisher,
+            // request a fresh snapshot so the player follows the authoritative lower-ID GM immediately.
+            int lowestRemoteGm = GetLowestRemoteGm(localActor);
+            if (!localGm && _confirmedRemotePublisher != 0 && lowestRemoteGm > 0 && lowestRemoteGm < _confirmedRemotePublisher)
+            {
+                _needsResync = true;
+                _nextRequest = 0f;
+            }
 
             bool roleChanged = boardOrActorChanged || wasPublisher != IsPublisher ||
                 prevPublisher != _confirmedRemotePublisher || (wasFollowing != Following && _confirmedRemotePublisher == 0);
@@ -146,6 +176,8 @@ namespace TSDynamicLights.Net
                 if (_remote != null) ReuseLights(lights);
                 _remote = lights;
                 _confirmedRemotePublisher = sender;
+                _probingLowerGm = false;
+                _probeUntil = 0f;
                 _receivedRevision = revision;
                 _needsResync = false;
             }
@@ -178,6 +210,21 @@ namespace TSDynamicLights.Net
 
         public void Tick(float now, long nowMs, bool editing, Func<int, byte[], bool> send)
         {
+            if (_probingLowerGm)
+            {
+                if (_probeUntil <= 0f) _probeUntil = now + CoGmProbeSeconds;
+                else if (now >= _probeUntil)
+                {
+                    // No lower-ID GM responded with a modded snapshot: assume they are modless and claim publisher.
+                    _probingLowerGm = false;
+                    _probeUntil = 0f;
+                    _remote = null;
+                    _publish = true;
+                    _publishAt = 0f;
+                    _needsResync = false;
+                }
+            }
+
             if (Following)
             {
                 if (now >= _nextPrune)
@@ -188,14 +235,14 @@ namespace TSDynamicLights.Net
                 }
                 if ((_receivedRevision == 0 || _needsResync) && now >= _nextRequest)
                 {
-                    _nextRequest = now + 4f;
+                    _nextRequest = now + (_probingLowerGm ? 1.2f : 4f);
                     int requestTarget = GetRequestTarget();
-                    if (requestTarget >= 0)
-                        send(requestTarget, PacketFraming.EncodeMessage(Request, _board.ToByteArray(), ++_transfer)[0]);
+                    if (requestTarget >= 0 && _boardBytes.Length == 16)
+                        send(requestTarget, PacketFraming.EncodeMessage(Request, _boardBytes, ++_transfer)[0]);
                 }
                 return;
             }
-            if (!IsPublisher || !_store.CanEdit || _store.Error != null) return;
+            if (!IsPublisher || !_store.CanEdit) return;
 
             if (_store.Revision != _observedEdit)
             {
@@ -236,8 +283,41 @@ namespace TSDynamicLights.Net
             }
         }
 
+        private bool HasLowerRemoteGm(int localActor)
+        {
+            if (localActor <= 0) return false;
+            foreach (int gm in _gmActors)
+                if (gm > 0 && gm < localActor) return true;
+            return false;
+        }
+
+        private int GetLowestRemoteGm(int localActor)
+        {
+            int lowest = 0;
+            foreach (int gm in _gmActors)
+            {
+                if (gm <= 0 || gm == localActor) continue;
+                if (lowest == 0 || gm < lowest) lowest = gm;
+            }
+            return lowest;
+        }
+
         private int GetRequestTarget()
         {
+            if (_probingLowerGm)
+            {
+                int singleLower = -1, count = 0;
+                foreach (int gm in _gmActors)
+                {
+                    if (gm <= 0 || gm >= _localActor) continue;
+                    singleLower = gm;
+                    ++count;
+                }
+                return count == 0 ? -1 : (count == 1 ? singleLower : 0);
+            }
+            int lowestRemote = GetLowestRemoteGm(_localActor);
+            if (!_localGm && _confirmedRemotePublisher > 0 && lowestRemote > 0 && lowestRemote < _confirmedRemotePublisher)
+                return lowestRemote;
             if (_confirmedRemotePublisher > 0 && _gmActors.Contains(_confirmedRemotePublisher))
                 return _confirmedRemotePublisher;
             int singleGm = -1;
@@ -258,7 +338,7 @@ namespace TSDynamicLights.Net
             {
                 using var data = new MemoryStream();
                 using var writer = new BinaryWriter(data);
-                writer.Write(_board.ToByteArray());
+                writer.Write(_boardBytes);
                 writer.Write(++_publishedRevision);
                 writer.Write(Utf8.GetBytes(_store.EncodeSnapshot()));
                 return PacketFraming.EncodeMessage(Snapshot, data.ToArray(), ++_transfer);

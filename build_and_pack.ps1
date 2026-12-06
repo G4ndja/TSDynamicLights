@@ -8,12 +8,36 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+$csproj = Join-Path $root 'TSDynamicLights.csproj'
+$pluginCs = Join-Path $root 'src/Plugin.cs'
+$manifest = Join-Path $root 'thunderstore/manifest.json'
+$toml = Join-Path $root 'thunderstore.toml'
+$changelog = Join-Path $root 'CHANGELOG.md'
 $bundle = Join-Path $root 'assets/bundles/tsdynamiclights_shaders.bundle'
+
+# Single-source version sync check across .csproj, Plugin.cs, manifest.json, and thunderstore.toml
+$metadata = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+$version = $metadata.version_number
+$modName = $metadata.name
+[xml]$csprojXml = Get-Content -LiteralPath $csproj -Raw -Encoding UTF8
+$csprojVersion = ($csprojXml.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+if ($csprojVersion -ne $version) { throw "Version mismatch: .csproj ($csprojVersion) != manifest.json ($version)" }
+$pluginText = Get-Content -LiteralPath $pluginCs -Raw -Encoding UTF8
+if ($pluginText -notmatch ('Version\s*=\s*"' + [regex]::Escape($version) + '"')) {
+    throw "Version mismatch: src/Plugin.cs does not match manifest.json ($version)"
+}
+if (Test-Path -LiteralPath $toml) {
+    $tomlText = Get-Content -LiteralPath $toml -Raw -Encoding UTF8
+    if ($tomlText -notmatch ('versionNumber\s*=\s*"' + [regex]::Escape($version) + '"')) {
+        throw "Version mismatch: thunderstore.toml does not match manifest.json ($version)"
+    }
+}
+
 if ($RebuildShader -or !(Test-Path -LiteralPath $bundle)) {
     $project = Join-Path $root 'unity_shader_builder'
     $log = Join-Path $project 'lights-bundle.log'
     $editor = Start-Process -FilePath $UnityExe -ArgumentList (
-        '-batchmode -nographics -quit -projectPath "' + $project +
+        '-batchmode -force-d3d11 -quit -projectPath "' + $project +
         '" -executeMethod BuildDynamicLightsBundle.Build -logFile "' + $log + '"'
     ) -PassThru -WindowStyle Hidden
     if (-not $editor.WaitForExit(120000)) {
@@ -21,20 +45,20 @@ if ($RebuildShader -or !(Test-Path -LiteralPath $bundle)) {
         throw "Unity shader build timed out. See $log"
     }
     if ($editor.ExitCode -ne 0 -or !(Test-Path -LiteralPath $bundle)) {
+        if (Test-Path -LiteralPath $log) {
+            Get-Content -LiteralPath $log -Tail 40 | Out-Host
+        }
         throw "Unity shader build failed. See $log"
     }
 }
 
-dotnet build (Join-Path $root 'TSDynamicLights.csproj') -c Release --nologo
+dotnet build $csproj -c Release --nologo
 if ($LASTEXITCODE -ne 0) { throw 'The Release build failed.' }
 
-$manifest = Join-Path $root 'thunderstore/manifest.json'
-$metadata = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
-$modName = $metadata.name
 $dllFileName = "$modName.dll"
 $dist = Join-Path $root 'dist'
 New-Item -Path $dist -ItemType Directory -Force | Out-Null
-$archive = Join-Path $dist ("LocalDev-" + $modName + '-' + $metadata.version_number + '.zip')
+$archive = Join-Path $dist ("$modName-$version.zip")
 $dll = Join-Path $root "bin/Release/netstandard2.1/$dllFileName"
 $temporary = Join-Path $dist ([Guid]::NewGuid().ToString('N') + '.tmp')
 
@@ -44,6 +68,9 @@ $zip = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode
 try {
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $manifest, 'manifest.json') | Out-Null
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $root 'README.md'), 'README.md') | Out-Null
+    if (Test-Path -LiteralPath $changelog) {
+        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $changelog, 'CHANGELOG.md') | Out-Null
+    }
     [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $root 'thunderstore/icon.png'), 'icon.png') | Out-Null
     if (Test-Path -LiteralPath (Join-Path $root 'LICENSE')) {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $root 'LICENSE'), 'LICENSE') | Out-Null
@@ -58,18 +85,49 @@ Move-Item -LiteralPath $temporary -Destination $archive -Force
 Write-Host "Built $archive"
 
 if ($Install) {
-    $argsText = '--game talespire --profile "' + $Profile + '" --install "' + $archive + '"'
-    if (-not (Get-Process -Name gale -ErrorAction SilentlyContinue)) { $argsText += ' --no-gui' }
-    $null = Start-Process -FilePath $GaleExe -ArgumentList $argsText -PassThru -WindowStyle Hidden
-    $installed = Join-Path $env:APPDATA "com.kesomannen.gale/talespire/profiles/$Profile/BepInEx/plugins/$modName/$dllFileName"
-    $expected = (Get-FileHash -LiteralPath $dll).Hash
-    for ($attempt = 0; $attempt -lt 60; ++$attempt) {
-        if ((Test-Path -LiteralPath $installed) -and
-            (Get-FileHash -LiteralPath $installed -ErrorAction SilentlyContinue).Hash -eq $expected) {
-            Write-Host "Verified installation in Gale $Profile ($installed)"
-            return
-        }
-        Start-Sleep -Milliseconds 250
+    $GaleProfileDir = Join-Path $env:APPDATA "com.kesomannen.gale\talespire\profiles\$Profile"
+    $GalePluginsDir = Join-Path $GaleProfileDir 'BepInEx\plugins'
+    $LegacyDir = Join-Path $GalePluginsDir "LocalDev-$modName"
+    if (Test-Path -LiteralPath $LegacyDir) {
+        Remove-Item -LiteralPath $LegacyDir -Recurse -Force
     }
-    throw "Gale did not install the expected DLL in $Profile"
+
+    $galeRunning = $null -ne (Get-Process -Name 'gale' -ErrorAction SilentlyContinue)
+    $argList = @('--game', 'talespire', '--profile', "`"$Profile`"", '--install', "`"$archive`"")
+    if (-not $galeRunning) { $argList += '--no-gui' }
+
+    $proc = Start-Process -FilePath $GaleExe -ArgumentList ($argList -join ' ') -PassThru -WindowStyle Hidden
+    $installedDir = Join-Path $GalePluginsDir $modName
+    $installedDll = Join-Path $installedDir $dllFileName
+    $installedManifest = Join-Path $installedDir 'manifest.json'
+    $expectedHash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+
+    $verified = $false
+    try {
+        if (-not $galeRunning) {
+            if (-not $proc.WaitForExit(20000)) { throw 'Gale CLI timed out.' }
+            if ($proc.ExitCode -ne 0) { throw "Gale CLI exited with code $($proc.ExitCode)." }
+        }
+        for ($attempt = 0; $attempt -lt 60; ++$attempt) {
+            if ((Test-Path -LiteralPath $installedDll) -and (Test-Path -LiteralPath $installedManifest)) {
+                $m = Get-Content -LiteralPath $installedManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+                $h = (Get-FileHash -LiteralPath $installedDll -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+                if ($m.version_number -eq $version -and $h -eq $expectedHash) {
+                    $verified = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    finally {
+        if ($galeRunning -and -not $proc.HasExited) {
+            Start-Sleep -Milliseconds 400
+            try { $proc.Kill() } catch { }
+        }
+    }
+    if (-not $verified) {
+        throw "Gale profile '$Profile' did not update '$installedDll' to v$version ($expectedHash)."
+    }
+    Write-Host "Verified installation in Gale $Profile ($installedDll, SHA256=$expectedHash)"
 }

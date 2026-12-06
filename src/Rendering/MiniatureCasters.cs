@@ -74,6 +74,8 @@ namespace TSDynamicLights.Rendering
                 new Dictionary<SkinnedMeshRenderer, (Mesh, SkinPose)>();
             public readonly Dictionary<SkinnedMeshRenderer, (Mesh Mesh, int Frame)> Baked =
                 new Dictionary<SkinnedMeshRenderer, (Mesh, int)>();
+            public readonly Dictionary<Renderer, MeshFilter> MeshFilters =
+                new Dictionary<Renderer, MeshFilter>();
             public Bounds Bounds;
             public bool HasBounds;
             public Bounds VisualBounds;
@@ -127,10 +129,26 @@ namespace TSDynamicLights.Rendering
         {
             if (!_casters.TryGetValue(asset, out Caster caster))
             {
+                // Broad-phase reject distant unseen creatures before allocating a Caster or visiting renderers.
+                if (_captureLights.Count == 0 || !RoughlyNearAnyLight(asset, _captureLights))
+                    return;
                 caster = new Caster();
                 _casters.Add(asset, caster);
             }
             caster.LastSeen = _scan;
+            if (_captureLights.Count == 0 || !RoughlyNearAnyLight(asset, _captureLights))
+            {
+                caster.HasVisualBounds = false;
+                if (caster.HasBounds)
+                {
+                    invalidate(caster.Bounds);
+                    caster.HasBounds = false;
+                    caster.Poses.Clear();
+                    caster.Samples.Clear();
+                    caster.NextAnimationUpdate = now;
+                }
+                return;
+            }
             bool changed = caster.Morph != morph;
             if (changed)
             {
@@ -262,8 +280,7 @@ namespace TSDynamicLights.Rendering
                     }
                     else
                     {
-                        var filter = renderer.GetComponent<MeshFilter>();
-                        mesh = filter != null ? filter.sharedMesh : null;
+                        mesh = GetStaticSharedMesh(caster, renderer);
                     }
 
                     if (mesh == null) continue;
@@ -296,12 +313,33 @@ namespace TSDynamicLights.Rendering
                     if (!GeometryUtility.TestPlanesAABB(planes, bounds) || !IntersectsLight(bounds, lights)) continue;
                     if (!Renderable(renderer)) continue;
                     Mesh mesh = renderer is SkinnedMeshRenderer skin ? skin.sharedMesh :
-                        renderer.GetComponent<MeshFilter>()?.sharedMesh;
+                        GetStaticSharedMesh(caster, renderer);
                     if (mesh != null && mesh.subMeshCount > 0)
                         _receivers.Add((renderer, mesh.subMeshCount));
                 }
             }
             return _receivers.Count != 0;
+        }
+
+        private static Mesh GetStaticSharedMesh(Caster caster, Renderer renderer)
+        {
+            if (!caster.MeshFilters.TryGetValue(renderer, out MeshFilter filter))
+            {
+                filter = renderer.GetComponent<MeshFilter>();
+                caster.MeshFilters[renderer] = filter;
+            }
+            return filter != null ? filter.sharedMesh : null;
+        }
+
+        private static bool RoughlyNearAnyLight(CreatureBoardAsset asset, IReadOnlyList<LightCoverage> lights)
+        {
+            float scale = 1f;
+            try { scale = Mathf.Max(1f, asset.Scale); } catch { }
+            float radius = Mathf.Max(3.5f, scale * 3.5f);
+            Vector3 pos = asset.transform.position;
+            var broad = new Bounds(new Vector3(pos.x, pos.y + scale * 1.25f, pos.z),
+                new Vector3(radius * 2f, radius * 2f, radius * 2f));
+            return IntersectsLight(broad, lights);
         }
 
         public void RecordReceivers(CommandBuffer commands, Material material)
@@ -338,6 +376,7 @@ namespace TSDynamicLights.Rendering
             foreach (var baked in caster.Baked.Values) Object.Destroy(baked.Mesh);
             caster.Baked.Clear();
             caster.Skins.Clear();
+            caster.MeshFilters.Clear();
             caster.Renderers.Clear();
             caster.Samples.Clear();
         }

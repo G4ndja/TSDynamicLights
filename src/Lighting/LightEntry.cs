@@ -53,8 +53,10 @@ namespace TSDynamicLights
 
         public void SetRotation(Quaternion rotation)
         {
-            Direction = rotation * Vector3.forward;
-            Up = rotation * Vector3.up;
+            Vector3 dir = rotation * Vector3.forward;
+            Direction = dir.sqrMagnitude > 0.0001f ? dir.normalized : Vector3.down;
+            Vector3 up = Vector3.ProjectOnPlane(rotation * Vector3.up, Direction);
+            Up = up.sqrMagnitude > 0.0001f ? up.normalized : Vector3.zero;
         }
 
         public void Aim(Vector3 direction) =>
@@ -297,54 +299,76 @@ namespace TSDynamicLights
             return 2048;
         }
 
-        public static bool TryViewportBounds(Camera camera, Bounds bounds, out Vector4 rect)
+        public static bool TryViewportBounds(Camera camera, Bounds bounds, out Vector4 rect) =>
+            TryViewportBounds(camera.worldToCameraMatrix, camera.projectionMatrix,
+                camera.projectionMatrix * camera.worldToCameraMatrix, camera.nearClipPlane, camera.orthographic,
+                bounds, out rect);
+
+        public static bool TryViewportBounds(Matrix4x4 view, Matrix4x4 proj, Matrix4x4 viewProj, float near,
+            bool orthographic, Bounds bounds, out Vector4 rect)
         {
-            // Project the tight bounding sphere analytically in view space first so point lights
-            // whose sqrt(3)*Range AABB corner pokes behind nearClipPlane do not fall back to a
-            // fullscreen (0,0,1,1) quad when the camera is actually outside the light's sphere.
+            bool isCube = Mathf.Abs(bounds.extents.x - bounds.extents.y) <= 1e-4f &&
+                          Mathf.Abs(bounds.extents.y - bounds.extents.z) <= 1e-4f;
             Vector4 sphereRect = new Vector4(0f, 0f, 1f, 1f);
-            if (!camera.orthographic)
+            if (!orthographic)
             {
-                float radius = bounds.extents.x == bounds.extents.y && bounds.extents.y == bounds.extents.z
-                    ? bounds.extents.x
-                    : bounds.extents.magnitude;
-                if (!TrySphereViewportRect(camera, bounds.center, radius, out sphereRect))
+                float radius = isCube ? bounds.extents.x : bounds.extents.magnitude;
+                if (!TrySphereViewportRect(view, proj, near, bounds.center, radius, out sphereRect))
                 {
                     rect = default;
                     return false;
                 }
-            }
-
-            Vector2 min = Vector2.one;
-            Vector2 max = Vector2.zero;
-            for (int corner = 0; corner < 8; ++corner)
-            {
-                Vector3 e = bounds.extents;
-                Vector3 p = bounds.center + new Vector3((corner & 1) == 0 ? -e.x : e.x,
-                    (corner & 2) == 0 ? -e.y : e.y, (corner & 4) == 0 ? -e.z : e.z);
-                Vector3 screen = camera.WorldToViewportPoint(p);
-                if (screen.z <= camera.nearClipPlane)
+                // For point lights (cubic bounds), the analytical sphere projection is strictly tighter than
+                // projecting all 8 corners of the sqrt(3)-larger AABB — return immediately with 0 corner math.
+                if (isCube)
                 {
                     rect = sphereRect;
                     return rect.z > rect.x && rect.w > rect.y;
                 }
-                min = Vector2.Min(min, screen);
-                max = Vector2.Max(max, screen);
+            }
+
+            Vector3 c = bounds.center;
+            Vector3 e = bounds.extents;
+            float minX = 1f, minY = 1f, maxX = 0f, maxY = 0f;
+            for (int corner = 0; corner < 8; ++corner)
+            {
+                float px = c.x + ((corner & 1) == 0 ? -e.x : e.x);
+                float py = c.y + ((corner & 2) == 0 ? -e.y : e.y);
+                float pz = c.z + ((corner & 4) == 0 ? -e.z : e.z);
+                float vz = -(view.m20 * px + view.m21 * py + view.m22 * pz + view.m23);
+                if (vz <= near)
+                {
+                    rect = sphereRect;
+                    return rect.z > rect.x && rect.w > rect.y;
+                }
+                float cw = viewProj.m30 * px + viewProj.m31 * py + viewProj.m32 * pz + viewProj.m33;
+                if (Mathf.Abs(cw) < 1e-6f)
+                {
+                    rect = sphereRect;
+                    return rect.z > rect.x && rect.w > rect.y;
+                }
+                float invW = 0.5f / cw;
+                float u = (viewProj.m00 * px + viewProj.m01 * py + viewProj.m02 * pz + viewProj.m03) * invW + 0.5f;
+                float v = (viewProj.m10 * px + viewProj.m11 * py + viewProj.m12 * pz + viewProj.m13) * invW + 0.5f;
+                if (u < minX) minX = u;
+                if (v < minY) minY = v;
+                if (u > maxX) maxX = u;
+                if (v > maxY) maxY = v;
             }
 
             rect = new Vector4(
-                Mathf.Max(sphereRect.x, Mathf.Clamp01(min.x)),
-                Mathf.Max(sphereRect.y, Mathf.Clamp01(min.y)),
-                Mathf.Min(sphereRect.z, Mathf.Clamp01(max.x)),
-                Mathf.Min(sphereRect.w, Mathf.Clamp01(max.y)));
+                Mathf.Max(sphereRect.x, Mathf.Clamp01(minX)),
+                Mathf.Max(sphereRect.y, Mathf.Clamp01(minY)),
+                Mathf.Min(sphereRect.z, Mathf.Clamp01(maxX)),
+                Mathf.Min(sphereRect.w, Mathf.Clamp01(maxY)));
             return rect.z > rect.x && rect.w > rect.y;
         }
 
-        private static bool TrySphereViewportRect(Camera camera, Vector3 worldCenter, float radius, out Vector4 rect)
+        private static bool TrySphereViewportRect(Matrix4x4 view, Matrix4x4 proj, float near,
+            Vector3 worldCenter, float radius, out Vector4 rect)
         {
-            Vector3 c = camera.worldToCameraMatrix.MultiplyPoint3x4(worldCenter);
+            Vector3 c = view.MultiplyPoint3x4(worldCenter);
             float cz = -c.z;
-            float near = camera.nearClipPlane;
             if (cz + radius <= near)
             {
                 rect = default;
@@ -357,7 +381,6 @@ namespace TSDynamicLights
                 return true;
             }
 
-            Matrix4x4 proj = camera.projectionMatrix;
             ProjectSphereAxis(c.x, cz, radius, near, proj.m00, proj.m02, out float minX, out float maxX);
             ProjectSphereAxis(c.y, cz, radius, near, proj.m11, proj.m12, out float minY, out float maxY);
             const float pad = 0.004f;

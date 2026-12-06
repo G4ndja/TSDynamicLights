@@ -66,6 +66,9 @@ namespace TSDynamicLights.Net
         {
             private readonly Queue<(int sender, byte[] data)> _inbox = new Queue<(int, byte[])>();
             private readonly HashSet<int> _gmActors = new HashSet<int>();
+            private readonly RaiseEventOptions _broadcastOptions = new RaiseEventOptions { CachingOption = EventCaching.DoNotCache, Receivers = ReceiverGroup.Others };
+            private readonly RaiseEventOptions _targetedOptions = new RaiseEventOptions { CachingOption = EventCaching.DoNotCache };
+            private readonly int[] _singleTarget = new int[1];
             private readonly LightSyncSession _session;
             private readonly Func<int, byte[], bool> _send;
             private Guid _board;
@@ -109,8 +112,7 @@ namespace TSDynamicLights.Net
                     foreach (var player in PhotonNetwork.otherPlayers)
                     {
                         if (player == null || player.IsInactive || player.ID <= 0) continue;
-                        if (BoardSessionManager.PhotonIdToClientGuid.TryGetValue(player.ID, out var client) &&
-                            BoardSessionManager.ClientsModes.TryGetValue(client, out var mode) && mode == ClientMode.GameMaster)
+                        if (IsRemoteActorGm(player.ID))
                             _gmActors.Add(player.ID);
                     }
                     _session.SetRoom(board, localActor, gm, _gmActors);
@@ -130,12 +132,35 @@ namespace TSDynamicLights.Net
                 _session.Tick(now, nowMs, editing, _send);
             }
 
-            private static bool Send(int actor, byte[] data)
+            private static bool IsRemoteActorGm(int actorId)
             {
-                var options = new RaiseEventOptions { CachingOption = EventCaching.DoNotCache };
-                if (actor > 0) options.TargetActors = new[] { actor };
-                else options.Receivers = ReceiverGroup.Others;
-                return PhotonNetwork.RaiseEvent(EventCode, data, true, options);
+                try
+                {
+                    if (BoardSessionManager.PhotonIdToClientGuid != null &&
+                        BoardSessionManager.PhotonIdToClientGuid.TryGetValue(actorId, out var client))
+                    {
+                        if (BoardSessionManager.ClientsModes != null &&
+                            BoardSessionManager.ClientsModes.TryGetValue(client, out var mode))
+                            return mode == ClientMode.GameMaster;
+
+                        if (BoardSessionManager.ClientsPlayerGuids != null &&
+                            BoardSessionManager.ClientsPlayerGuids.TryGetValue(client, out var playerGuid))
+                            return CampaignSessionManager.AreAnyOfPlayersClientsInGmMode(playerGuid);
+                    }
+                }
+                catch { }
+                return false;
+            }
+
+            private bool Send(int actor, byte[] data)
+            {
+                if (actor > 0)
+                {
+                    _singleTarget[0] = actor;
+                    _targetedOptions.TargetActors = _singleTarget;
+                    return PhotonNetwork.RaiseEvent(EventCode, data, true, _targetedOptions);
+                }
+                return PhotonNetwork.RaiseEvent(EventCode, data, true, _broadcastOptions);
             }
 
             public void Dispose()

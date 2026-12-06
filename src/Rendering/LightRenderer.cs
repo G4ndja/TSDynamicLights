@@ -7,6 +7,22 @@ namespace TSDynamicLights.Rendering
 {
     internal sealed class LightRenderer : IDisposable
     {
+        private readonly struct PreparedLight
+        {
+            public readonly LightEntry Light;
+            public readonly Vector4 Rect;
+            public readonly float LightWeight;
+            public readonly float ShadowWeight;
+
+            public PreparedLight(LightEntry light, Vector4 rect, float lightWeight, float shadowWeight)
+            {
+                Light = light;
+                Rect = rect;
+                LightWeight = lightWeight;
+                ShadowWeight = shadowWeight;
+            }
+        }
+
         private readonly struct VisibleLight
         {
             public readonly LightEntry Light;
@@ -41,12 +57,12 @@ namespace TSDynamicLights.Rendering
         private static readonly int MiniatureShadowId = Shader.PropertyToID("_DLMiniatureShadow");
         private static readonly int MiniatureShadowMapId = Shader.PropertyToID("_DLMiniatureShadowMap");
         private static readonly int TorchOffsetId = Shader.PropertyToID("_DLTorchOffset");
-        private static readonly int InvProjId = Shader.PropertyToID("_DLInvProj");
-        private static readonly int CameraToWorldId = Shader.PropertyToID("_DLCameraToWorld");
+        private static readonly int InvViewProjId = Shader.PropertyToID("_DLInvViewProj");
         private static readonly int ReceiverMaskId = Shader.PropertyToID("_DLMiniatureReceivers");
         private static readonly int ReceiverMaskActiveId = Shader.PropertyToID("_DLReceiversActive");
         private static readonly int ReceiverSizeId = Shader.PropertyToID("_DLReceiverSize");
         private readonly Plane[] _planes = new Plane[6];
+        private readonly List<PreparedLight> _prepared = new List<PreparedLight>();
         private readonly List<VisibleLight> _visible = new List<VisibleLight>();
         private readonly List<ShadowCandidate> _selectedShadows = new List<ShadowCandidate>();
         private readonly List<MiniatureCasters.LightCoverage> _receiverLights = new List<MiniatureCasters.LightCoverage>();
@@ -54,15 +70,17 @@ namespace TSDynamicLights.Rendering
         private readonly CommandBuffer _commands = new CommandBuffer { name = "TSDynamicLights deferred lighting" };
         private readonly Material _material;
         private readonly Cubemap _emptyCube;
-        private readonly float _shadowDistance;
-        private readonly float _lightDistance;
+        private readonly Func<float> _shadowDistanceProvider;
+        private readonly Func<float> _lightDistanceProvider;
         private Camera _attached;
         private IReadOnlyList<LightEntry> _lights;
         private ShadowCache _shadows;
+        private int _preparedFrame = -1;
+        private Matrix4x4 _preparedView, _preparedProj;
         public int Visible => _visible.Count;
         public int Shadowed { get; private set; }
 
-        public LightRenderer(Shader shader, float shadowDistance, float lightDistance)
+        public LightRenderer(Shader shader, Func<float> shadowDistanceProvider, Func<float> lightDistanceProvider)
         {
             _material = new Material(shader);
             _emptyCube = new Cubemap(1, TextureFormat.RFloat, false)
@@ -76,9 +94,49 @@ namespace TSDynamicLights.Rendering
             for (int f = 0; f < 6; ++f) _emptyCube.SetPixels(clear, (CubemapFace)f);
             _emptyCube.Apply(false, true);
 
-            _shadowDistance = shadowDistance;
-            _lightDistance = Mathf.Max(lightDistance, shadowDistance + 4f);
+            _shadowDistanceProvider = shadowDistanceProvider;
+            _lightDistanceProvider = lightDistanceProvider;
             Camera.onPreRender += OnPreRender;
+        }
+
+        private void GetDistances(out float shadowDistance, out float lightDistance)
+        {
+            shadowDistance = Mathf.Clamp(_shadowDistanceProvider(), 4f, 256f);
+            lightDistance = Mathf.Max(Mathf.Clamp(_lightDistanceProvider(), 8f, 512f), shadowDistance + 4f);
+        }
+
+        private void CollectVisible(Camera camera, IReadOnlyList<LightEntry> lights, bool collectShadows)
+        {
+            _prepared.Clear();
+            if (collectShadows) _selectedShadows.Clear();
+
+            GetDistances(out float shadowDistance, out float lightDistance);
+            GeometryUtility.CalculateFrustumPlanes(camera, _planes);
+            Vector3 cameraPosition = camera.transform.position;
+            Matrix4x4 view = camera.worldToCameraMatrix;
+            Matrix4x4 proj = camera.projectionMatrix;
+            Matrix4x4 viewProj = proj * view;
+            float near = camera.nearClipPlane;
+            bool ortho = camera.orthographic;
+            _preparedView = view;
+            _preparedProj = proj;
+            _preparedFrame = Time.frameCount;
+
+            for (int i = 0; i < lights.Count; ++i)
+            {
+                var light = lights[i];
+                if (!LightVolume.TryVisibleBounds(light, cameraPosition, _planes, lightDistance,
+                        out Bounds bounds, out float distance) ||
+                    !LightVolume.TryViewportBounds(view, proj, viewProj, near, ortho, bounds, out Vector4 rect))
+                    continue;
+
+                float lightWeight = LightVolume.LodWeight(distance, lightDistance, 12f);
+                float shadowWeight = light.Shadows == ShadowMode.Off ? 0f
+                    : LightVolume.LodWeight(distance, shadowDistance, 8f);
+                _prepared.Add(new PreparedLight(light, rect, lightWeight, shadowWeight));
+                if (collectShadows && shadowWeight > 0f)
+                    _selectedShadows.Add(new ShadowCandidate(light, rect));
+            }
         }
 
         public void Render(Camera camera, IReadOnlyList<LightEntry> lights, ShadowCache shadows)
@@ -87,66 +145,53 @@ namespace TSDynamicLights.Rendering
             _shadows = shadows;
             if (camera == null || camera.actualRenderingPath != RenderingPath.DeferredShading || lights == null || lights.Count == 0)
             {
+                _prepared.Clear();
                 _visible.Clear();
                 _selectedShadows.Clear();
+                _preparedFrame = -1;
                 Shadowed = 0;
                 shadows.Update(null, null, _selectedShadows, _material);
                 Attach(null);
                 return;
             }
 
-            // Compute exact current-frame camera frustum and projected viewport rectangles in LateUpdate
-            // so ShadowCache captures newly visible faces and sizes maps before OnPreRender runs this frame.
-            _selectedShadows.Clear();
-            GeometryUtility.CalculateFrustumPlanes(camera, _planes);
-            Vector3 cameraPosition = camera.transform.position;
-            foreach (var light in lights)
-            {
-                if (light.Shadows == ShadowMode.Off) continue;
-                if (!LightVolume.TryVisibleBounds(light, cameraPosition, _planes, _lightDistance, out Bounds bounds, out float distance))
-                    continue;
-                if (LightVolume.LodWeight(distance, _shadowDistance, 8f) <= 0f) continue;
-                if (!LightVolume.TryViewportBounds(camera, bounds, out Vector4 rect)) continue;
-                _selectedShadows.Add(new ShadowCandidate(light, rect));
-            }
-
+            // Compute exact current-frame camera frustum and projected viewport rectangles once in LateUpdate
+            // so ShadowCache captures newly visible faces and OnPreRender reuses the exact projection results.
+            CollectVisible(camera, lights, collectShadows: true);
             shadows.Update(camera, _planes, _selectedShadows, _material);
             Attach(camera);
         }
 
         private void OnPreRender(Camera camera)
         {
-            if (camera != _attached) return;
+            if (camera != _attached || _lights == null || _shadows == null) return;
             _commands.Clear();
             _visible.Clear();
             _receiverLights.Clear();
             Shadowed = 0;
 
-            GeometryUtility.CalculateFrustumPlanes(camera, _planes);
-            Vector3 cameraPosition = camera.transform.position;
-            foreach (var light in _lights)
-            {
-                if (!LightVolume.TryVisibleBounds(light, cameraPosition, _planes, _lightDistance,
-                        out Bounds bounds, out float distance) ||
-                    !LightVolume.TryViewportBounds(camera, bounds, out Vector4 rect))
-                    continue;
+            Matrix4x4 view = camera.worldToCameraMatrix;
+            Matrix4x4 proj = camera.projectionMatrix;
+            if (_preparedFrame != Time.frameCount || view != _preparedView || proj != _preparedProj)
+                CollectVisible(camera, _lights, collectShadows: false);
 
-                float lightWeight = LightVolume.LodWeight(distance, _lightDistance, 12f);
-                float shadowWeight = light.Shadows == ShadowMode.Off ? 0f
-                    : LightVolume.LodWeight(distance, _shadowDistance, 8f);
+            for (int i = 0; i < _prepared.Count; ++i)
+            {
+                var item = _prepared[i];
                 Vector3 shadowOrigin = default;
                 RenderTexture miniMap = null;
                 int miniFaces = 0;
-                var map = shadowWeight > 0f
-                    ? _shadows.Map(light, out shadowOrigin, out miniMap, out miniFaces)
+                var map = item.ShadowWeight > 0f
+                    ? _shadows.Map(item.Light, out shadowOrigin, out miniMap, out miniFaces)
                     : null;
                 if (map != null)
                 {
                     Shadowed++;
                     if (miniFaces != 0)
-                        _receiverLights.Add(new MiniatureCasters.LightCoverage(light));
+                        _receiverLights.Add(new MiniatureCasters.LightCoverage(item.Light));
                 }
-                _visible.Add(new VisibleLight(light, rect, lightWeight, shadowWeight, map, miniMap, miniFaces, shadowOrigin));
+                _visible.Add(new VisibleLight(item.Light, item.Rect, item.LightWeight, item.ShadowWeight,
+                    map, miniMap, miniFaces, shadowOrigin));
             }
 
             if (_visible.Count == 0) return;
@@ -163,14 +208,14 @@ namespace TSDynamicLights.Rendering
                 _shadows.Miniatures.RecordReceivers(_commands, _material);
             }
             _commands.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            // Keep the projection in GPU depth space, including reversed Z.
-            // The shader already accounts for the target's vertical orientation.
-            _commands.SetGlobalMatrix(InvProjId, GL.GetGPUProjectionMatrix(camera.projectionMatrix, false).inverse);
-            _commands.SetGlobalMatrix(CameraToWorldId, camera.cameraToWorldMatrix);
+            // Combine cameraToWorld * inverse(GPUProjection) once per frame on CPU so LightPixel does 1 matrix multiply instead of 2.
+            Matrix4x4 invViewProj = camera.cameraToWorldMatrix * GL.GetGPUProjectionMatrix(proj, false).inverse;
+            _commands.SetGlobalMatrix(InvViewProjId, invViewProj);
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             float time = Time.unscaledTime;
-            foreach (var item in _visible)
+            for (int i = 0; i < _visible.Count; ++i)
             {
+                var item = _visible[i];
                 var light = item.Light;
                 Vector3 pos = light.Position;
                 Vector3 dir = light.Direction;

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -8,8 +9,8 @@ namespace TSDynamicLights.Rendering
 
     internal sealed class NativeLightRenderer
     {
-        private readonly float _shadowDistance;
-        private readonly float _lightDistance;
+        private readonly Func<float> _shadowDistanceProvider;
+        private readonly Func<float> _lightDistanceProvider;
         private readonly Plane[] _planes = new Plane[6];
         private readonly Dictionary<LightEntry, Light> _instances = new Dictionary<LightEntry, Light>();
         private readonly HashSet<LightEntry> _seen = new HashSet<LightEntry>();
@@ -20,10 +21,10 @@ namespace TSDynamicLights.Rendering
         public int Visible { get; private set; }
         public int Shadowed { get; private set; }
 
-        public NativeLightRenderer(float shadowDistance, float lightDistance)
+        public NativeLightRenderer(Func<float> shadowDistanceProvider, Func<float> lightDistanceProvider)
         {
-            _shadowDistance = shadowDistance;
-            _lightDistance = Mathf.Max(lightDistance, shadowDistance + 4f);
+            _shadowDistanceProvider = shadowDistanceProvider;
+            _lightDistanceProvider = lightDistanceProvider;
         }
 
         public void Render(Camera camera, IReadOnlyList<LightEntry> lights)
@@ -34,6 +35,8 @@ namespace TSDynamicLights.Rendering
                 return;
             }
 
+            float shadowDistance = Mathf.Clamp(_shadowDistanceProvider(), 4f, 256f);
+            float lightDistance = Mathf.Max(Mathf.Clamp(_lightDistanceProvider(), 8f, 512f), shadowDistance + 4f);
             Visible = Shadowed = 0;
             _seen.Clear();
             GeometryUtility.CalculateFrustumPlanes(camera, _planes);
@@ -42,21 +45,23 @@ namespace TSDynamicLights.Rendering
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             bool legacyIntensity = linear && !GraphicsSettings.lightsUseLinearIntensity;
             float time = Time.unscaledTime;
-            foreach (var light in lights)
+            for (int i = 0; i < lights.Count; ++i)
             {
+                var light = lights[i];
                 _seen.Add(light);
                 _instances.TryGetValue(light, out Light instance);
-                if (!LightVolume.TryVisibleBounds(light, cameraPosition, _planes, _lightDistance, out _, out float distance))
+                if (!LightVolume.TryVisibleBounds(light, cameraPosition, _planes, lightDistance, out _, out float distance))
                 {
                     if (instance != null && instance.enabled) instance.enabled = false;
                     continue;
                 }
 
-                float intensity = light.Intensity * LightVolume.LodWeight(distance, _lightDistance, 12f);
+                float intensity = light.Intensity * LightVolume.LodWeight(distance, lightDistance, 12f);
                 float shadowWeight = shadowsEnabled && light.Shadows != ShadowMode.Off
-                    ? LightVolume.LodWeight(distance, _shadowDistance, 8f) : 0f;
+                    ? LightVolume.LodWeight(distance, shadowDistance, 8f) : 0f;
+                if (shadowWeight < 0.05f) shadowWeight = 0f;
                 if (instance == null) _instances[light] = instance = CreateLight();
-                Apply(instance, light, time, linear, legacyIntensity, intensity, shadowWeight);
+                Apply(instance, light, time, linear, legacyIntensity, intensity, shadowWeight, distance, shadowDistance);
                 Visible++;
                 if (shadowWeight > 0f) Shadowed++;
             }
@@ -96,7 +101,7 @@ namespace TSDynamicLights.Rendering
         }
 
         private static void Apply(Light instance, LightEntry light, float time, bool linear, bool legacyIntensity,
-            float intensity, float shadowWeight)
+            float intensity, float shadowWeight, float distance, float shadowDistance)
         {
             bool spot = light.Kind == LightKind.Spot;
             var type = spot ? LightType.Spot : LightType.Point;
@@ -126,10 +131,17 @@ namespace TSDynamicLights.Rendering
             if (instance.color != workingColor) instance.color = workingColor;
             if (instance.intensity != intensity) instance.intensity = intensity;
 
-            // The shared PCSS preference maps to Unity's soft preset in this backend.
+            // The shared PCSS preference maps to Unity's soft preset in this backend;
+            // step shadow map resolution down on distant lights to avoid 6-face full-res waste.
             var shadows = shadowWeight <= 0f ? LightShadows.None
                 : light.Shadows == ShadowMode.Hard ? LightShadows.Hard : LightShadows.Soft;
             if (instance.shadows != shadows) instance.shadows = shadows;
+            if (shadowWeight > 0f)
+            {
+                var shadowRes = distance > shadowDistance * 0.55f ? LightShadowResolution.Low
+                    : (distance > shadowDistance * 0.25f ? LightShadowResolution.Medium : LightShadowResolution.FromQualitySettings);
+                if (instance.shadowResolution != shadowRes) instance.shadowResolution = shadowRes;
+            }
             if (instance.shadowStrength != shadowWeight) instance.shadowStrength = shadowWeight;
             if (!instance.enabled) instance.enabled = true;
         }
@@ -184,7 +196,7 @@ namespace TSDynamicLights.Rendering
         {
             if (light == null) return;
             light.enabled = false;
-            Object.Destroy(light.gameObject);
+            UnityEngine.Object.Destroy(light.gameObject);
         }
     }
 }

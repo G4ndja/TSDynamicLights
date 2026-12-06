@@ -1,13 +1,13 @@
 # Third-Party Notices
 
-This project incorporates or adapts conventions from the following open-source project under the MIT License:
+This project incorporates or adapts conventions and algorithms from the following open-source projects and published techniques:
 
 ---
 
 ## SetInjectionFlag
 
 - **Repository**: https://github.com/TaleSpire-Modding/SetInjectionFlag
-- **Scope in this project**: `src/UI/LoginModBadge.cs` implements registration of the active mod entry under `"Installed Mods:"` on TaleSpire's Login screen (`"Copyright Text"`), interoperable with `SetInjectionFlag`.
+- **Scope in this project**: Standalone handling of `AppStateManager.UsingCodeInjection = true` (`src/Plugin.cs`) and registration of the active mod entry under `"Installed Mods:"` on TaleSpire's Login screen (`src/UI/LoginModBadge.cs`).
 - **License**: MIT License
 
 ```text
@@ -33,3 +33,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## Published Graphics Algorithms Referenced
+
+- **Percentage-Closer Soft Shadows (PCSS)**: Randima Fernando, *Percentage-Closer Soft Shadows*, NVIDIA / SIGGRAPH 2005 Sketches.

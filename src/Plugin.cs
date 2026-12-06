@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using BepInEx;
 using BepInEx.Configuration;
+using TaleSpire.Ui;
 using TSDynamicLights.Net;
 using TSDynamicLights.Rendering;
 using UnityEngine;
@@ -17,14 +18,15 @@ namespace TSDynamicLights
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
         public const string PluginName = "TSDynamicLights";
-        public const string Version = "0.2.3";
+        public const string Version = "0.2.4";
         private ConfigEntry<KeyCode> _menuKey;
+        private ConfigEntry<string> _uiLanguage;
         private ConfigEntry<int> _shadowRefreshRate;
         private ConfigEntry<int> _shadowResolution;
         private ConfigEntry<LightingBackend> _lightingBackend;
+        private ConfigEntry<float> _shadowDistance;
+        private ConfigEntry<float> _lightDistance;
         private LightingBackend? _activeBackend;
-        private float _shadowDistance;
-        private float _lightDistance;
         private BoardLightStore _store;
         private LightEditor _editor;
         private LightRenderer _renderer;
@@ -39,27 +41,34 @@ namespace TSDynamicLights
 
         private void Awake()
         {
-            _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.Delete, "Открыть окно источников света.");
+            useGUILayout = false;
+            try { AppStateManager.UsingCodeInjection = true; }
+            catch (Exception ex) { Logger.LogWarning($"Could not set UsingCodeInjection flag: {ex.Message}"); }
+
+            _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.Delete, "Hotkey to open or close the Dynamic Lights window.");
+            _uiLanguage = Config.Bind("General", "Language", "EN", new ConfigDescription(
+                "In-game UI language (EN or RU).", new AcceptableValueList<string>("EN", "RU")));
             _lightingBackend = Config.Bind("Рендер", "LightingBackend", LightingBackend.Custom,
-                "Локальный метод рендера освещения. Custom — карты мода и PCSS, Native — свет и тени TaleSpire.");
+                "Local lighting render backend: Custom (PCSS shadow maps) or Native (TaleSpire / Unity lights).");
             if (_lightingBackend.Value is not (LightingBackend.Custom or LightingBackend.Native))
                 _lightingBackend.Value = LightingBackend.Custom;
             _shadowResolution = Config.Bind("Тени", "Resolution", 512, new ConfigDescription(
-                "Разрешение грани карты теней мода.", new AcceptableValueList<int>(256, 512, 1024, 2048)));
+                "Shadow cubemap face resolution in Custom / PCSS mode.", new AcceptableValueList<int>(256, 512, 1024, 2048)));
             _shadowRefreshRate = Config.Bind("Тени", "ShadowRefreshRate", 30, new ConfigDescription(
-                "Локальная частота обновления карт теней факелов и миниатюр.", new AcceptableValueList<int>(30, 60)));
+                "Local shadow refresh rate for flickering torches and moving miniatures (Hz).", new AcceptableValueList<int>(30, 60)));
             _shadowDistance = Config.Bind("DistanceLOD", "ShadowDistance", 64f, new ConfigDescription(
-                "Расстояние от камеры до границы радиуса источника, после которого тени отключаются.",
-                new AcceptableValueRange<float>(4f, 256f))).Value;
+                "Distance from the camera to the light radius boundary beyond which shadows fade out.",
+                new AcceptableValueRange<float>(4f, 256f)));
             _lightDistance = Config.Bind("DistanceLOD", "LightDistance", 120f, new ConfigDescription(
-                "Расстояние от камеры до границы радиуса источника, после которого свет отключается.",
-                new AcceptableValueRange<float>(8f, 512f))).Value;
+                "Distance from the camera to the light radius boundary beyond which lights fade out.",
+                new AcceptableValueRange<float>(8f, 512f)));
+
             _store = new BoardLightStore(Path.Combine(Paths.ConfigPath, "TSDynamicLights", "boards"), Logger);
             _lightSession = new LightSyncSession(_store, Logger);
             _lightSync = new LightPhotonSync(_lightSession, Logger);
-            _editor = new LightEditor(_store, _lightingBackend, _shadowRefreshRate, _shadowResolution, Logger);
+            _editor = new LightEditor(_store, _lightingBackend, _shadowRefreshRate, _shadowResolution, _uiLanguage, Logger);
             _deleteBinding = new MenuDeleteBinding(_menuKey, () => _editor?.SuppressEscape == true, Logger);
-            _nativeRenderer = new NativeLightRenderer(_shadowDistance, _lightDistance);
+            _nativeRenderer = new NativeLightRenderer(() => _shadowDistance.Value, () => _lightDistance.Value);
             _loginBadge = new LoginModBadge(PluginName, Version, Logger);
             SetLightingBackend(_lightingBackend.Value);
             Logger.LogInfo($"{PluginName} {Version} initialized. Open with {_menuKey.Value}.");
@@ -84,7 +93,7 @@ namespace TSDynamicLights
                 _bundle = AssetBundle.LoadFromStream(stream);
                 var shader = _bundle?.LoadAsset<Shader>("Assets/Shaders/DynamicLights.shader");
                 if (shader == null || !shader.isSupported) throw new InvalidDataException("Deferred lighting shader unavailable.");
-                _renderer = new LightRenderer(shader, _shadowDistance, _lightDistance);
+                _renderer = new LightRenderer(shader, () => _shadowDistance.Value, () => _lightDistance.Value);
                 _shadows = new ShadowCache(_shadowResolution.Value, Logger);
             }
             catch (Exception ex)
@@ -108,7 +117,8 @@ namespace TSDynamicLights
         {
             if (_store == null) return;
             if (!_editor.DraggingGizmo) _store.Tick();
-            bool ready = BoardSessionManager.InBoard && BoardSessionManager.CurrentBoardInfo.IsValid &&
+            bool ready = BoardSessionManager.HasInstance && BoardSessionManager.InBoard &&
+                BoardSessionManager.CurrentBoardInfo.IsValid &&
                 BoardSessionManager.BoardPresentation != null && CameraController.HasInstance;
             Guid current = ready ? (Guid)BoardSessionManager.CurrentBoardInfo.Id.Value : Guid.Empty;
             bool boardAvailable = true;
@@ -131,6 +141,7 @@ namespace TSDynamicLights
                 _editor.Toggle(camera != null);
 
             _editor.SetBoardAvailable(camera != null);
+            useGUILayout = _editor.IsOpen;
             var lights = canEdit ? _store.Lights : _lightSession.Remote;
             var backend = _lightingBackend.Value;
             SetLightingBackend(backend);
@@ -148,12 +159,17 @@ namespace TSDynamicLights
 
         private static bool IsTextInputFocused()
         {
+            if (InputFieldManager.IsInputFieldActive()) return true;
             var selected = EventSystem.current?.currentSelectedGameObject;
             return selected != null && (selected.GetComponent<InputField>()?.isFocused == true ||
                 selected.GetComponent<TMP_InputField>()?.isFocused == true);
         }
 
-        private void OnGUI() => _editor?.Draw();
+        private void OnGUI()
+        {
+            if (_editor != null && _editor.IsOpen)
+                _editor.Draw();
+        }
 
         private void OnApplicationFocus(bool focus)
         {
@@ -162,18 +178,19 @@ namespace TSDynamicLights
 
         private void OnDisable()
         {
-            _nativeRenderer?.Clear();
-            ReleaseCustomRenderer();
+            try { _nativeRenderer?.Clear(); } catch { }
+            try { ReleaseCustomRenderer(); } catch { }
             _activeBackend = null;
         }
 
         private void OnDestroy()
         {
-            _editor?.Dispose();
-            _deleteBinding?.Dispose();
-            _loginBadge?.Dispose();
-            _lightSync?.Dispose();
-            _store?.Flush();
+            // Flush unsaved board lights first so shutdown exceptions in UI/scene teardown cannot lose edits.
+            try { _store?.Flush(); } catch (Exception ex) { Logger.LogWarning($"Flush on destroy failed: {ex.Message}"); }
+            try { _lightSync?.Dispose(); } catch { }
+            try { _editor?.Dispose(); } catch { }
+            try { _deleteBinding?.Dispose(); } catch { }
+            try { _loginBadge?.Dispose(); } catch { }
         }
     }
 }
