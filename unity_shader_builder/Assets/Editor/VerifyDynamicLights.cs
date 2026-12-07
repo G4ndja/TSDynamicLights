@@ -38,7 +38,7 @@ public static class VerifyDynamicLights
         var pixels = new Texture2D(Size, Size, TextureFormat.RGBAFloat, false, true);
         var commands = new CommandBuffer();
         var properties = new MaterialPropertyBlock();
-        var shadowMap = CreateShadowMap(Size);
+        Texture shadowMap = CreateShadowMap(Size);
         var emptyCube = CreateEmptyCube();
         Texture activeMiniMap = emptyCube;
         int activeMiniMask = 0;
@@ -186,6 +186,10 @@ public static class VerifyDynamicLights
             // Verify lateral (+X/-X/+Z/-Z) Gather smoothness on low light casting horizontal shadows onto floor.
             VerifyLateralFaceGatherSmoothness();
 
+            // Verify custom GPU board culling compute shader + Pass 3 BOARD_DEPTH (exact AABB-vs-pyramid,
+            // all 6 faces, close wide tabletop without convex d^2 leak, small props, CastShadows==Off & HideVolume).
+            VerifyBoardCullAndDepthPass(camera, material, floor.GetComponent<MeshFilter>().sharedMesh);
+
             Debug.Log($"Dynamic Lights GPU checks passed: point range, color, spotlight aim, blocker shadow and {softPixels} PCSS penumbra pixels.");
 
             // Benchmark 7 lights at 2560x1440 (1440p) across 512, 1024, and 2048 cubemap resolutions + capture cost!
@@ -310,6 +314,226 @@ public static class VerifyDynamicLights
                 {
                     shadowMap = saved;
                     Object.DestroyImmediate(latCube);
+                }
+            }
+
+            void VerifyBoardCullAndDepthPass(Camera cam, Material mat, Mesh cubeMesh)
+            {
+                var compute = AssetDatabase.LoadAssetAtPath<ComputeShader>("Assets/Shaders/DynamicLightsCull.compute");
+                Assert(compute != null && compute.HasKernel("CullToCubeFaces"), "DynamicLightsCull.compute missing or invalid");
+                int kernel = compute.FindKernel("CullToCubeFaces");
+
+                const int testRes = 512;
+                const int meshCount = 64; // Exercise high MeshRendererIndex (e.g. 42) just like loaded TaleSpire props.
+                const int propMeshIdx = 42;
+                const int nonCasterMeshIdx = 17;
+
+                // Light at (0, 0.55, 0) (lantern sitting right above a wide tabletop!), range = 5.0m.
+                Vector3 eye = new Vector3(0f, 0.55f, 0f);
+                float range = 5.0f;
+
+                // 8 instances in a mock ZoneGpuState:
+                //   0 (mesh 42, caster): WIDE tabletop directly under lantern at (0, 0.30, 0), size (3.2, 0.08, 1.4).
+                //      All 8 corners have |x| = 1.6 > |y| (0.21..0.29) and |z| (0.7) -> TaleSpire's 8-corner culler drops -Y/+Z/-Z!
+                //   1 (mesh 42, caster): Crate on +X at (+1.4, 0.45, 0), size (0.4, 0.9, 0.4).
+                //   2 (mesh 42, caster): Chest on -X at (-1.4, 0.45, 0), size (0.4, 0.9, 0.4).
+                //   3 (mesh 42, caster): Crate on +Z at (0, 0.45, +1.4), size (0.4, 0.9, 0.4) -> tests face 4 (+Z)!
+                //   4 (mesh 42, caster): Chest on -Z at (0, 0.45, -1.4), size (0.4, 0.9, 0.4) -> tests face 5 (-Z)!
+                //   5 (mesh 42, caster): Small prop (hammer/bowl, 0.14m tall) at (+0.75, 0.42, +0.75), size (0.14, 0.14, 0.14).
+                //   6 (mesh 42, caster, HideVolume hidden): Huge box at (-0.9, 0.45, +0.9) with PackedState0 = 1 -> MUST be skipped!
+                //   7 (mesh 17, CastShadows == Off, OptionsMask = 0): Huge box at (+0.9, 0.45, -0.9) -> MUST be skipped!
+                Matrix4x4[] transforms = {
+                    Matrix4x4.TRS(new Vector3(0f, 0.30f, 0f), Quaternion.identity, new Vector3(2.0f, 0.08f, 0.8f)),
+                    Matrix4x4.TRS(new Vector3(1.4f, 0.45f, 0f), Quaternion.identity, new Vector3(0.4f, 0.9f, 0.4f)),
+                    Matrix4x4.TRS(new Vector3(-1.4f, 0.45f, 0f), Quaternion.identity, new Vector3(0.4f, 0.9f, 0.4f)),
+                    Matrix4x4.TRS(new Vector3(0f, 0.45f, 1.4f), Quaternion.identity, new Vector3(0.4f, 0.9f, 0.4f)),
+                    Matrix4x4.TRS(new Vector3(0f, 0.45f, -1.4f), Quaternion.identity, new Vector3(0.4f, 0.9f, 0.4f)),
+                    Matrix4x4.TRS(new Vector3(0.75f, 0.35f, 0.75f), Quaternion.identity, new Vector3(0.14f, 0.14f, 0.14f)),
+                    Matrix4x4.TRS(new Vector3(-0.9f, 0.45f, 0.9f), Quaternion.identity, new Vector3(0.6f, 0.9f, 0.6f)),
+                    Matrix4x4.TRS(new Vector3(0.9f, 0.45f, -0.9f), Quaternion.identity, new Vector3(0.6f, 0.9f, 0.6f))
+                };
+                Bounds[] boundsArr = {
+                    new Bounds(new Vector3(0f, 0.30f, 0f), new Vector3(2.0f, 0.08f, 0.8f)),
+                    new Bounds(new Vector3(1.4f, 0.45f, 0f), new Vector3(0.4f, 0.9f, 0.4f)),
+                    new Bounds(new Vector3(-1.4f, 0.45f, 0f), new Vector3(0.4f, 0.9f, 0.4f)),
+                    new Bounds(new Vector3(0f, 0.45f, 1.4f), new Vector3(0.4f, 0.9f, 0.4f)),
+                    new Bounds(new Vector3(0f, 0.45f, -1.4f), new Vector3(0.4f, 0.9f, 0.4f)),
+                    new Bounds(new Vector3(0.75f, 0.35f, 0.75f), new Vector3(0.14f, 0.14f, 0.14f)),
+                    new Bounds(new Vector3(-0.9f, 0.45f, 0.9f), new Vector3(0.6f, 0.9f, 0.6f)),
+                    new Bounds(new Vector3(0.9f, 0.45f, -0.9f), new Vector3(0.6f, 0.9f, 0.6f))
+                };
+                // PlaceableGpuIdentifier = 3 uints (ShaderStateId, 0, 0). Index 6 maps to hidden ShaderState 1; others map to visible ShaderState 0.
+                uint[] identifiers = new uint[transforms.Length * 3];
+                identifiers[6 * 3] = 1u;
+                // ShaderState = (float, float, uint PackedState0, uint PackedState1) = 16 bytes. State 0 visible (0), State 1 hidden (1).
+                uint[] shaderStates = { 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+                // CullingWorkgroupData = (Count, IdOffset, MeshRendererIndex, OptionsMask).
+                // Group 0: 7 instances (0..6) of mesh 42, OptionsMask=1. Group 1: 1 instance (7) of mesh 17, IdOffset=64-7=57, OptionsMask=0.
+                uint[] workgroups = {
+                    7u, 0u, (uint)propMeshIdx, 1u,
+                    1u, 57u, (uint)nonCasterMeshIdx, 0u
+                };
+
+                int total = transforms.Length;
+                int[] offsets = new int[meshCount];
+                offsets[propMeshIdx] = 0;
+
+                int argCount = meshCount * 6;
+                var initArgs = new GraphicsBuffer.IndirectDrawIndexedArgs[argCount];
+                uint idxCount = cubeMesh.GetIndexCount(0);
+                uint startIdx = cubeMesh.GetIndexStart(0);
+                uint baseVtx = cubeMesh.GetBaseVertex(0);
+                for (int f = 0; f < 6; ++f)
+                {
+                    initArgs[propMeshIdx * 6 + f] = new GraphicsBuffer.IndirectDrawIndexedArgs
+                    {
+                        indexCountPerInstance = idxCount,
+                        instanceCount = 0u,
+                        startIndex = startIdx,
+                        baseVertexIndex = baseVtx,
+                        startInstance = 0u
+                    };
+                }
+
+                var tfBuf = new ComputeBuffer(total, 64, ComputeBufferType.Structured);
+                var bndBuf = new ComputeBuffer(total, 24, ComputeBufferType.Structured);
+                var idBuf = new ComputeBuffer(total, 12, ComputeBufferType.Structured);
+                var wgBuf = new ComputeBuffer(2, 16, ComputeBufferType.Structured);
+                var offBuf = new ComputeBuffer(meshCount, 4, ComputeBufferType.Structured);
+                var stBuf = new ComputeBuffer(2, 16, ComputeBufferType.Structured);
+                var masterTf = new ComputeBuffer(6 * total, 64, ComputeBufferType.Structured);
+                int argStride = GraphicsBuffer.IndirectDrawIndexedArgs.size;
+                var templateArgs = new GraphicsBuffer(GraphicsBuffer.Target.CopySource, argCount, argStride);
+                var argsBuf = new GraphicsBuffer(
+                    GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination,
+                    argCount, argStride);
+
+                var boardCube = new RenderTexture(testRes, testRes, 0, GraphicsFormat.R32_SFloat, 0)
+                {
+                    dimension = TextureDimension.Cube, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp
+                };
+                var scratchCube = new RenderTexture(testRes, testRes, 24, GraphicsFormat.R32_SFloat, 0)
+                {
+                    dimension = TextureDimension.Cube, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp
+                };
+                var faceCmds = new CommandBuffer[6];
+                for (int f = 0; f < 6; ++f) faceCmds[f] = new CommandBuffer();
+
+                var savedShadow = shadowMap;
+                var prevRt = RenderTexture.active;
+                var prevPos = Shader.GetGlobalVector("_WorldSpaceCameraPos");
+                bool prevCull = GL.invertCulling;
+                try
+                {
+                    Assert(boardCube.Create() && scratchCube.Create(), "Failed to create board cull test cubemaps");
+                    tfBuf.SetData(transforms);
+                    bndBuf.SetData(boundsArr);
+                    idBuf.SetData(identifiers);
+                    wgBuf.SetData(workgroups);
+                    offBuf.SetData(offsets);
+                    stBuf.SetData(shaderStates);
+                    templateArgs.SetData(initArgs);
+
+                    Graphics.CopyBuffer(templateArgs, argsBuf);
+                    compute.SetBuffer(kernel, "TS_Zone_TransformBuffer", tfBuf);
+                    compute.SetBuffer(kernel, "TS_Zone_BoundsBuffer", bndBuf);
+                    compute.SetBuffer(kernel, "TS_Zone_Identifiers", idBuf);
+                    compute.SetBuffer(kernel, "TS_Zone_CullingWorkgroupData", wgBuf);
+                    compute.SetBuffer(kernel, "TS_Zone_AssetMeshRendererOffsetBuffer", offBuf);
+                    compute.SetBuffer(kernel, "TS_Zone_ShaderStateBuffer", stBuf);
+                    compute.SetBuffer(kernel, "TS_Zone_MasterTransformBuffer", masterTf);
+                    compute.SetBuffer(kernel, "TS_Zone_Draw_IndirectArgsBuffer", argsBuf);
+                    compute.SetVector("TS_Zone_CameraPosition", new Vector4(eye.x, eye.y, eye.z, range));
+                    compute.SetInt("TS_Zone_CubeCullSectionSize", total);
+                    compute.SetInt("_DLFaceMask", 63);
+                    compute.Dispatch(kernel, 2, 1, 1);
+
+                    // Verify args counts on GPU readback: -Y face (3) MUST contain the wide tabletop; +Z (4) and -Z (5) MUST contain crates/tabletop;
+                    // non-caster mesh 17 MUST have 0 instances on every face!
+                    var readArgs = new GraphicsBuffer.IndirectDrawIndexedArgs[argCount];
+                    argsBuf.GetData(readArgs);
+                    Assert(readArgs[propMeshIdx * 6 + 3].instanceCount >= 1u, "Custom compute failed to emit wide tabletop into -Y face");
+                    Assert(readArgs[propMeshIdx * 6 + 4].instanceCount >= 2u, "Custom compute failed to emit +Z crate/tabletop into +Z face");
+                    Assert(readArgs[propMeshIdx * 6 + 5].instanceCount >= 2u, "Custom compute failed to emit -Z chest/tabletop into -Z face");
+                    for (int f = 0; f < 6; ++f)
+                        Assert(readArgs[nonCasterMeshIdx * 6 + f].instanceCount == 0u, $"Non-shadow-casting mesh emitted on face {f}");
+
+                    // Record Pass 3 BOARD_DEPTH indirect draws matching BoardOccluderCapture / CubemapFaceCommands.
+                    var mpb = new MaterialPropertyBlock();
+                    mpb.SetBuffer("TS_Zone_MasterTransformBuffer", masterTf);
+                    for (int f = 0; f < 6; ++f)
+                    {
+                        mpb.SetInt("TS_Zone_AssetMeshRendererOffset", offsets[propMeshIdx] + f * total);
+                        faceCmds[f].DrawMeshInstancedIndirect(cubeMesh, 0, mat, 3, argsBuf,
+                            (propMeshIdx * 6 + f) * GraphicsBuffer.IndirectDrawIndexedArgs.size, mpb);
+                    }
+
+                    Vector3[] right = { Vector3.back, Vector3.forward, Vector3.right, Vector3.right, Vector3.right, Vector3.left };
+                    Vector3[] up = { Vector3.down, Vector3.down, Vector3.forward, Vector3.back, Vector3.down, Vector3.down };
+                    Vector3[] back = { Vector3.left, Vector3.right, Vector3.down, Vector3.up, Vector3.back, Vector3.forward };
+                    var proj = Matrix4x4.Perspective(90f, 1f, 0.035f, range + 0.05f);
+                    GL.PushMatrix();
+                    GL.invertCulling = true;
+                    Shader.SetGlobalVector("_WorldSpaceCameraPos", eye);
+                    for (int f = 0; f < 6; ++f)
+                    {
+                        Graphics.SetRenderTarget(scratchCube, 0, (CubemapFace)f);
+                        GL.Clear(true, true, new Color(3f * range * range + 1f, 0f, 0f, 0f));
+                        var view = Matrix4x4.identity;
+                        view.SetRow(0, new Vector4(right[f].x, right[f].y, right[f].z, -Vector3.Dot(right[f], eye)));
+                        view.SetRow(1, new Vector4(up[f].x, up[f].y, up[f].z, -Vector3.Dot(up[f], eye)));
+                        view.SetRow(2, new Vector4(back[f].x, back[f].y, back[f].z, -Vector3.Dot(back[f], eye)));
+                        GL.modelview = view;
+                        GL.LoadProjectionMatrix(proj);
+                        Graphics.ExecuteCommandBuffer(faceCmds[f]);
+                        Graphics.CopyTexture(scratchCube, f, 0, boardCube, f, 0);
+                    }
+                    GL.PopMatrix();
+                    GL.invertCulling = prevCull;
+                    RenderTexture.active = prevRt;
+                    Shader.SetGlobalVector("_WorldSpaceCameraPos", prevPos);
+
+                    // Render deferred PCSS lighting onto the y=0 floor with the captured board cubemap!
+                    shadowMap = boardCube;
+                    cam.transform.SetPositionAndRotation(new Vector3(0f, 7f, 0f), Quaternion.Euler(90f, 0f, 0f));
+                    cam.fieldOfView = 50f;
+                    SetLight(eye, range, Vector3.down, -2f, 0, default, 0.04f, testRes);
+                    Color[] refLit = Render();
+                    SetLight(eye, range, Vector3.down, -2f, 2, default, 0.04f, testRes);
+                    Color[] pcssOut = Render();
+
+                    float Vis(Vector3 p) => Tap(pcssOut, p).r / Mathf.Max(1e-4f, Tap(refLit, p).r);
+
+                    // 1. Directly beneath wide tabletop center (-Y face, exact pixel-shader d^2, NO convex leak!)
+                    Assert(Vis(new Vector3(0f, 0f, 0f)) < 0.02f, $"Wide tabletop directly under lantern leaked light: vis={Vis(Vector3.zero):F3}");
+                    // 2. Behind all 4 cardinal crates/chests (+X, -X, +Z, -Z!)
+                    Assert(Vis(new Vector3(2.4f, 0f, 0f)) < 0.02f, $"+X crate missed shadow: vis={Vis(new Vector3(2.4f, 0f, 0f)):F3}");
+                    Assert(Vis(new Vector3(-2.4f, 0f, 0f)) < 0.02f, $"-X chest missed shadow: vis={Vis(new Vector3(-2.4f, 0f, 0f)):F3}");
+                    Assert(Vis(new Vector3(0f, 0f, 2.4f)) < 0.02f, $"+Z crate missed shadow: vis={Vis(new Vector3(0f, 0f, 2.4f)):F3}");
+                    Assert(Vis(new Vector3(0f, 0f, -2.4f)) < 0.02f, $"-Z chest missed shadow: vis={Vis(new Vector3(0f, 0f, -2.4f)):F3}");
+                    // 3. Behind tiny 14cm table prop along (+0.75, 0.35, +0.75) ray projected onto y=0 floor at (+2.06, +2.06)
+                    Assert(Vis(new Vector3(2.06f, 0f, 2.06f)) < 0.15f, $"Small table prop missed shadow: vis={Vis(new Vector3(2.06f, 0f, 2.06f)):F3}");
+                    // 4. Open floor outside all casters MUST remain fully lit!
+                    Assert(Vis(new Vector3(1.6f, 0f, 1.3f)) > 0.95f, $"Open floor darkened unexpectedly: vis={Vis(new Vector3(1.6f, 0f, 1.3f)):F3}");
+                    // 5. Behind HideVolume-hidden box (-0.9, +0.9 -> floor -1.8, +1.8) MUST be LIT!
+                    Assert(Vis(new Vector3(-1.8f, 0f, 1.8f)) > 0.90f, $"HideVolume-hidden prop still cast a shadow: vis={Vis(new Vector3(-1.8f, 0f, 1.8f)):F3}");
+                    // 6. Behind CastShadows==Off box (+0.9, -0.9 -> floor +1.8, -1.8) MUST be LIT!
+                    Assert(Vis(new Vector3(1.8f, 0f, -1.8f)) > 0.90f, $"CastShadows==Off prop still cast a shadow: vis={Vis(new Vector3(1.8f, 0f, -1.8f)):F3}");
+
+                    Debug.Log("Dynamic Lights GPU board cull + BOARD_DEPTH pass check passed (all 6 faces, close tabletop, small prop, HideVolume, CastShadows==Off).");
+                }
+                finally
+                {
+                    shadowMap = savedShadow;
+                    GL.invertCulling = prevCull;
+                    RenderTexture.active = prevRt;
+                    Shader.SetGlobalVector("_WorldSpaceCameraPos", prevPos);
+                    for (int f = 0; f < 6; ++f) faceCmds[f].Release();
+                    tfBuf.Release(); bndBuf.Release(); idBuf.Release(); wgBuf.Release();
+                    offBuf.Release(); stBuf.Release(); masterTf.Release();
+                    templateArgs.Dispose(); argsBuf.Dispose();
+                    boardCube.Release(); Object.DestroyImmediate(boardCube);
+                    scratchCube.Release(); Object.DestroyImmediate(scratchCube);
                 }
             }
         }

@@ -69,14 +69,19 @@ namespace TSDynamicLights.Rendering
         private readonly List<LightEntry> _expired = new List<LightEntry>();
         private readonly List<LightEntry> _lightBuffer = new List<LightEntry>();
         private int _resolution;
+        private readonly Shader _lightingShader;
+        private readonly ComputeShader _boardCullCompute;
         private readonly ManualLogSource _log;
         private BoardPresentation _board;
         private BoardOccluderCapture _capture;
         private Camera _camera;
         private GameObject _cameraObject;
         private Material _occluder, _floorMaterial;
+        private int _occluderPass, _floorPass;
         private Mesh _floor;
         private bool _failed;
+        private int _lastBoardRevision = int.MinValue;
+        private double _pendingBoardSettleAt;
         private double _nextAllocationWarning;
         private double _refreshInterval = DefaultRefreshInterval;
         private readonly MiniatureCasters _minis = new MiniatureCasters();
@@ -87,9 +92,11 @@ namespace TSDynamicLights.Rendering
         public bool Available => !_failed;
         public MiniatureCasters Miniatures => _minis;
 
-        public ShadowCache(int resolution, ManualLogSource log)
+        public ShadowCache(int resolution, Shader lightingShader, ComputeShader boardCullCompute, ManualLogSource log)
         {
             _resolution = resolution;
+            _lightingShader = lightingShader;
+            _boardCullCompute = boardCullCompute;
             _log = log;
             _miniatureChanged = MiniatureChanged;
             _getDepthDelegate = GetSharedDepth;
@@ -128,6 +135,8 @@ namespace TSDynamicLights.Rendering
             _minis.Dispose();
             _board = board;
             _failed = false;
+            _lastBoardRevision = int.MinValue;
+            _pendingBoardSettleAt = 0.0;
             _nextAllocationWarning = 0f;
             ClearSlots();
             ReleaseSharedDepths();
@@ -139,10 +148,12 @@ namespace TSDynamicLights.Rendering
             if (_board == null) return;
 
             double now = Time.unscaledTimeAsDouble;
+            CheckBoardEdits(now);
             Slot next = null;
             bool refreshBoard = false;
             int facesToRender = 0;
-            if (!_failed && selected.Count != 0 && CameraController.HasInstance && ViewPointManager.HasInstance)
+            bool resourcesReady = _boardCullCompute != null || (CameraController.HasInstance && ViewPointManager.HasInstance);
+            if (!_failed && selected.Count != 0 && resourcesReady)
             {
                 _lightBuffer.Clear();
                 for (int i = 0; i < selected.Count; ++i)
@@ -251,7 +262,7 @@ namespace TSDynamicLights.Rendering
                     SharedBatchRenderer.SetBatchShadowRenderingState(false);
                     QualitySettings.shadowDistance = 0f;
                     int pop = _capture.Capture(_board, _camera, light, origin, facesToRender, slot.Cube, null,
-                        _occluder, _floor, _floorMaterial, _minis, miniatureMaterial, EnsureMini, null);
+                        _occluder, _occluderPass, _floor, _floorMaterial, _floorPass, _minis, miniatureMaterial, EnsureMini, null);
                     slot.PopulatedMiniatureFaces = incrementalFaces
                         ? (slot.PopulatedMiniatureFaces & ~facesToRender) | pop
                         : pop;
@@ -273,7 +284,7 @@ namespace TSDynamicLights.Rendering
             {
                 RenderTexture sharedDepth = GetSharedDepth(slot.SlotResolution);
                 int pop = _capture.Capture(_board, _camera, light, origin, facesToRender, slot.Cube, sharedDepth,
-                    _occluder, _floor, _floorMaterial, _minis, miniatureMaterial, EnsureMini, _getDepthDelegate);
+                    _occluder, _occluderPass, _floor, _floorMaterial, _floorPass, _minis, miniatureMaterial, EnsureMini, _getDepthDelegate);
                 slot.PopulatedMiniatureFaces = incrementalFaces
                     ? (slot.PopulatedMiniatureFaces & ~facesToRender) | pop
                     : pop;
@@ -585,6 +596,34 @@ namespace TSDynamicLights.Rendering
             }
         }
 
+        private void CheckBoardEdits(double now)
+        {
+            var boardModel = BoardSessionManager.HasInstance ? BoardSessionManager.Board : null;
+            if (boardModel != null)
+            {
+                int rev = boardModel.SyncworthyGameEventsCounter;
+                if (_lastBoardRevision != int.MinValue && rev != _lastBoardRevision)
+                {
+                    InvalidateAllSlots();
+                    // Schedule one debounced follow-up refresh after drop-in / door / chest animations settle.
+                    _pendingBoardSettleAt = now + 0.65;
+                }
+                _lastBoardRevision = rev;
+            }
+            if (_pendingBoardSettleAt > 0.0 && now >= _pendingBoardSettleAt)
+            {
+                _pendingBoardSettleAt = 0.0;
+                InvalidateAllSlots();
+            }
+        }
+
+        private void InvalidateAllSlots()
+        {
+            _capture?.InvalidateAll();
+            foreach (var slot in _slots.Values)
+                if (slot.Ready) slot.Dirty = true;
+        }
+
         private void ZoneChanged(ZonePresentation zone)
         {
             Bounds bounds = zone.ZoneBoundsWithOverlap;
@@ -596,11 +635,26 @@ namespace TSDynamicLights.Rendering
 
         private void EnsureResources()
         {
+            _capture ??= new BoardOccluderCapture(_board, _boardCullCompute,
+                CameraController.HasInstance ? CameraController.Instance.CullingComputeShader : null);
+
             if (_camera == null)
             {
-                var manager = ViewPointManager.Instance;
-                _occluder = new Material(manager.TilePropOccluderShader) { enableInstancing = true };
-                _floorMaterial = new Material(manager.StandardOccluderShader);
+                if (_capture.UsesCustomCull && _lightingShader != null)
+                {
+                    _occluder = new Material(_lightingShader);
+                    _occluderPass = BoardOccluderCapture.PassBoardDepth;
+                    _floorMaterial = _occluder;
+                    _floorPass = MiniatureCasters.PassMiniatureDepth;
+                }
+                else
+                {
+                    var manager = ViewPointManager.Instance;
+                    _occluder = new Material(manager.TilePropOccluderShader) { enableInstancing = true };
+                    _occluderPass = 0;
+                    _floorMaterial = new Material(manager.StandardOccluderShader);
+                    _floorPass = 0;
+                }
                 _cameraObject = new GameObject("Dynamic Lights shadow camera") { hideFlags = HideFlags.HideAndDontSave };
                 _cameraObject.SetActive(false);
                 _camera = _cameraObject.AddComponent<Camera>();
@@ -619,8 +673,6 @@ namespace TSDynamicLights.Rendering
                 _floor = primitive.GetComponent<MeshFilter>().sharedMesh;
                 Object.Destroy(primitive);
             }
-
-            _capture ??= new BoardOccluderCapture(_board, CameraController.Instance.CullingComputeShader);
         }
 
         private static RenderTexture CreateCube(int resolution, bool withDepth, string name)
@@ -675,8 +727,8 @@ namespace TSDynamicLights.Rendering
                 ReleaseSharedDepths();
             }
             if (_cameraObject != null) Object.Destroy(_cameraObject);
+            if (_floorMaterial != null && !ReferenceEquals(_floorMaterial, _occluder)) Object.Destroy(_floorMaterial);
             if (_occluder != null) Object.Destroy(_occluder);
-            if (_floorMaterial != null) Object.Destroy(_floorMaterial);
         }
     }
 }

@@ -18,7 +18,7 @@ namespace TSDynamicLights
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
         public const string PluginName = "TSDynamicLights";
-        public const string Version = "0.2.4";
+        public const string Version = "0.2.5";
         private ConfigEntry<KeyCode> _menuKey;
         private ConfigEntry<string> _uiLanguage;
         private ConfigEntry<int> _shadowRefreshRate;
@@ -93,8 +93,11 @@ namespace TSDynamicLights
                 _bundle = AssetBundle.LoadFromStream(stream);
                 var shader = _bundle?.LoadAsset<Shader>("Assets/Shaders/DynamicLights.shader");
                 if (shader == null || !shader.isSupported) throw new InvalidDataException("Deferred lighting shader unavailable.");
+                var cullCompute = _bundle?.LoadAsset<ComputeShader>("Assets/Shaders/DynamicLightsCull.compute");
+                if (cullCompute == null)
+                    Logger.LogWarning("Custom board culling compute shader not found in bundle; falling back to TaleSpire culler.");
                 _renderer = new LightRenderer(shader, () => _shadowDistance.Value, () => _lightDistance.Value);
-                _shadows = new ShadowCache(_shadowResolution.Value, Logger);
+                _shadows = new ShadowCache(_shadowResolution.Value, shader, cullCompute, Logger);
             }
             catch (Exception ex)
             {

@@ -290,8 +290,9 @@ Shader "Hidden/TSDynamicLights/Deferred"
                     float texel = 2.0 * _DLShadow.y;
                     float cubeRes = rcp(max(1e-5, _DLShadow.y));
                     float miniTexel = miniatureFaceMask != 0u ? max(texel, _DLMiniatureShadow.x) : texel;
-                    float bias = 0.02 + min(0.10, depth * texel) * (1.0 - cosine);
-                    float miniBias = 0.02 + min(0.10, depth * miniTexel) * (1.0 - cosine);
+                    float baseBias = min(0.02, 0.008 + depth * 0.015);
+                    float bias = baseBias + min(0.10, depth * texel) * (1.0 - cosine);
+                    float miniBias = baseBias + min(0.10, depth * miniTexel) * (1.0 - cosine);
                     float threshold = max(0.0, depth - bias);
                     [branch] if (_DLShadow.x < 1.5)
                     {
@@ -594,6 +595,56 @@ Shader "Hidden/TSDynamicLights/Deferred"
                 float depth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
                 clip(max(2.0e-6, abs(depth) * 0.0005) - abs(depth - position.z));
                 return 1;
+            }
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "BOARD_DEPTH"
+            Cull Off
+            ZWrite On
+            ZTest LEqual
+            Blend Off
+            ColorMask R
+
+            CGPROGRAM
+            #pragma target 4.5
+            #pragma vertex BoardVertex
+            #pragma fragment BoardDepth
+            #include "UnityCG.cginc"
+
+            struct InstanceMatrix
+            {
+                float4 Col0;
+                float4 Col1;
+                float4 Col2;
+                float4 Col3;
+            };
+
+            StructuredBuffer<InstanceMatrix> TS_Zone_MasterTransformBuffer;
+            int TS_Zone_AssetMeshRendererOffset;
+
+            struct BoardInput
+            {
+                float4 position : SV_POSITION;
+                float3 fromLight : TEXCOORD0;
+            };
+
+            BoardInput BoardVertex(float4 vertex : POSITION, uint instanceId : SV_InstanceID)
+            {
+                InstanceMatrix m = TS_Zone_MasterTransformBuffer[instanceId + (uint)TS_Zone_AssetMeshRendererOffset];
+                float3 worldPos = m.Col0.xyz * vertex.x + m.Col1.xyz * vertex.y + m.Col2.xyz * vertex.z + m.Col3.xyz;
+                BoardInput result;
+                result.position = mul(UNITY_MATRIX_VP, float4(worldPos, 1.0));
+                result.fromLight = worldPos - _WorldSpaceCameraPos;
+                return result;
+            }
+
+            float4 BoardDepth(BoardInput input) : SV_Target
+            {
+                float d2 = dot(input.fromLight, input.fromLight);
+                return float4(d2, 0.0, 0.0, 0.0);
             }
             ENDCG
         }

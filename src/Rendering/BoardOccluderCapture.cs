@@ -9,11 +9,12 @@ using Object = UnityEngine.Object;
 
 namespace TSDynamicLights.Rendering
 {
-    // Read live board geometry with the same culling kernel as native view maps, keeping
-    // pooled per-light GPU argument/transform layouts so round-robining multiple torches
-    // at 30/60 Hz never thrashes CommandBuffers or CPU->GPU SetData uploads.
+    // Culls live TaleSpire board geometry per cubemap face on GPU using exact AABB-vs-pyramid
+    // and sphere-range intersection, matching native ShadowCastingMode & HideVolume rules.
+    // Pooled per-light GPU argument/transform layouts avoid CommandBuffer/SetData thrashing.
     internal sealed class BoardOccluderCapture : IDisposable
     {
+        public const int PassBoardDepth = 3;
         private const int MaxCachedPlans = 12;
         private const int PlanIdleFrames = 360;
 
@@ -55,7 +56,9 @@ namespace TSDynamicLights.Rendering
                 InitialArgs = new IndirectInstancingArgs[capacity * 6];
                 int stride = GraphicsBuffer.IndirectDrawIndexedArgs.size;
                 Template = new GraphicsBuffer(GraphicsBuffer.Target.CopySource, capacity * 6, stride);
-                Args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination, capacity * 6, stride);
+                Args = new GraphicsBuffer(
+                    GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.CopyDestination,
+                    capacity * 6, stride);
                 OffsetBuffer = new ComputeBuffer(capacity, sizeof(int), ComputeBufferType.Structured);
                 LayoutDirty = true;
             }
@@ -92,6 +95,7 @@ namespace TSDynamicLights.Rendering
         private static readonly int ShaderState = Shader.PropertyToID("TS_Zone_ShaderStateBuffer");
         private static readonly int FaceStride = Shader.PropertyToID("TS_Zone_CubeCullSectionSize");
         private static readonly int EyePosition = Shader.PropertyToID("TS_Zone_CameraPosition");
+        private static readonly int FaceMaskId = Shader.PropertyToID("_DLFaceMask");
 
         private readonly Dictionary<LightEntry, LightPlan> _plans = new Dictionary<LightEntry, LightPlan>();
         private readonly List<LightEntry> _evict = new List<LightEntry>();
@@ -99,27 +103,50 @@ namespace TSDynamicLights.Rendering
         private readonly BList<ZonePresentation> _zones;
         private readonly ComputeShader _cull;
         private readonly int _kernel;
+        private readonly bool _customCull;
         private readonly CubemapFaceCommands _draw;
         private int[] _counts = Array.Empty<int>();
 
-        public BoardOccluderCapture(BoardPresentation board, ComputeShader prototype)
+        public BoardOccluderCapture(BoardPresentation board, ComputeShader customCull, ComputeShader fallbackPrototype)
         {
             var field = typeof(BoardPresentation).GetField("_zonePresentations", BindingFlags.Instance | BindingFlags.NonPublic);
             var zones = field?.GetValue(board);
             _zones = zones?.GetType().GetField("List")?.GetValue(zones) as BList<ZonePresentation>
                 ?? throw new NotSupportedException("Board zone list unavailable.");
-            _kernel = prototype.FindKernel("TS_Zone_CullToFace");
-            _cull = Object.Instantiate(prototype);
+
+            if (customCull != null && customCull.HasKernel("CullToCubeFaces"))
+            {
+                _customCull = true;
+                _kernel = customCull.FindKernel("CullToCubeFaces");
+                _cull = Object.Instantiate(customCull);
+            }
+            else if (fallbackPrototype != null)
+            {
+                _customCull = false;
+                _kernel = fallbackPrototype.FindKernel("TS_Zone_CullToFace");
+                _cull = Object.Instantiate(fallbackPrototype);
+            }
+            else
+            {
+                throw new NotSupportedException("Board culling compute shader unavailable.");
+            }
             _draw = new CubemapFaceCommands();
         }
 
         public bool UsesCamera => _draw.UsesCamera;
+        public bool UsesCustomCull => _customCull;
 
         public void InvalidateZone(Bounds zoneBounds)
         {
             foreach (var plan in _plans.Values)
                 if (plan.LastBounds.Intersects(zoneBounds))
                     plan.LayoutDirty = true;
+        }
+
+        public void InvalidateAll()
+        {
+            foreach (var plan in _plans.Values)
+                plan.LayoutDirty = true;
         }
 
         public void Release(LightEntry light)
@@ -144,9 +171,9 @@ namespace TSDynamicLights.Rendering
             _draw.RefreshMiniatures(camera, light, eye, faceMask, minis, material, ensureMiniatureTarget, getDepthForSize);
 
         public int Capture(BoardPresentation board, Camera camera, LightEntry light, Vector3 eye, int faceMask,
-            RenderTexture target, RenderTexture sharedDepth, Material occluder, Mesh floor, Material floorMaterial,
-            MiniatureCasters minis, Material miniatureMaterial, Func<RenderTexture> ensureMiniatureTarget,
-            Func<int, RenderTexture> getDepthForSize)
+            RenderTexture target, RenderTexture sharedDepth, Material occluder, int occluderPass, Mesh floor,
+            Material floorMaterial, int floorPass, MiniatureCasters minis, Material miniatureMaterial,
+            Func<RenderTexture> ensureMiniatureTarget, Func<int, RenderTexture> getDepthForSize)
         {
             PrunePlans();
             if (faceMask == 0) return 0;
@@ -179,16 +206,19 @@ namespace TSDynamicLights.Rendering
             }
             if (total == 0)
             {
-                return _draw.Render(camera, eye, range, target, sharedDepth, floor, floorMaterial, faceMask, null,
+                return _draw.Render(camera, eye, range, target, sharedDepth, floor, floorMaterial, floorPass, faceMask, null,
                     minis, light, miniatureMaterial, ensureMiniatureTarget, getDepthForSize);
             }
 
             var plan = GetOrCreatePlan(light);
             plan.LastBounds = bounds;
             plan.EnsureCatalog(meshCount);
-            plan.EnsureTransforms(checked(6 * total));
+            // Custom cull stores 1 matrix per instance (6 * total); TaleSpire's fallback TS_Zone_CullToFace
+            // stores forward + inverse matrices per instance (2 * 6 * total).
+            int matricesPerInstance = _customCull ? 1 : 2;
+            plan.EnsureTransforms(checked(matricesPerInstance * 6 * total));
             if (plan.LayoutDirty || plan.CountsChanged(_counts, meshCount))
-                RecordLayout(plan, meshCount, total, occluder);
+                RecordLayout(plan, meshCount, total, occluder, occluderPass);
 
             Graphics.CopyBuffer(plan.Template, plan.Args);
             board.ShaderStateManager.GetGpuStateInternals(out var state);
@@ -196,10 +226,11 @@ namespace TSDynamicLights.Rendering
             _cull.SetBuffer(_kernel, DrawArgs, plan.Args);
             _cull.SetBuffer(_kernel, OffsetsId, plan.OffsetBuffer);
             _cull.SetBuffer(_kernel, ShaderState, state);
-            _cull.SetVector(EyePosition, new Vector4(eye.x, eye.y, eye.z, 1f));
+            _cull.SetVector(EyePosition, new Vector4(eye.x, eye.y, eye.z, _customCull ? cullRadius + 0.05f : 1f));
             _cull.SetInt(FaceStride, total);
+            if (_customCull) _cull.SetInt(FaceMaskId, faceMask);
             foreach (var zone in _visible) zone.Cull(_kernel, _cull, null);
-            return _draw.Render(camera, eye, range, target, sharedDepth, floor, floorMaterial, faceMask, plan.Faces,
+            return _draw.Render(camera, eye, range, target, sharedDepth, floor, floorMaterial, floorPass, faceMask, plan.Faces,
                 minis, light, miniatureMaterial, ensureMiniatureTarget, getDepthForSize);
         }
 
@@ -249,7 +280,7 @@ namespace TSDynamicLights.Rendering
             }
         }
 
-        private void RecordLayout(LightPlan plan, int meshCount, int faceStride, Material material)
+        private void RecordLayout(LightPlan plan, int meshCount, int faceStride, Material material, int shaderPass)
         {
             plan.ClearFaces();
             int offset = 0;
@@ -258,12 +289,15 @@ namespace TSDynamicLights.Rendering
                 plan.Offsets[i] = offset;
                 if (_counts[i] == 0) continue;
                 var renderer = PlaceableManager.GetAssetMeshRendererByGlobalIndex(i);
+                // Match Native SharedBatchRenderer: skip non-shadow-casting subassets when custom compute filters OptionsMask.
+                if (_customCull && renderer.CastShadows == ShadowCastingMode.Off) continue;
                 var mesh = renderer.OccluderMesh != null ? renderer.OccluderMesh : renderer.Mesh;
+                if (mesh == null) continue;
                 var args = new IndirectInstancingArgs(mesh, renderer.SubMeshIndex);
                 for (int face = 0; face < 6; ++face)
                     plan.InitialArgs[6 * i + face] = args;
                 CubemapFaceCommands.AddMesh(plan.Faces, plan.Properties, mesh, renderer.SubMeshIndex, material,
-                    i, offset, faceStride, plan.Transforms, plan.Args);
+                    shaderPass, i, offset, faceStride, plan.Transforms, plan.Args);
                 offset += _counts[i];
             }
             plan.Template.SetData(plan.InitialArgs);

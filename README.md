@@ -3,6 +3,11 @@
 > ⚠️ **Vibecoded Mod** — Built with AI in Google Antigravity (MIT).  
 > ⚠️ **Vibecoded мод** — создан с ИИ в Google Antigravity (MIT).
 
+| Before (Vanilla TaleSpire) | After (TSDynamicLights) |
+| :---: | :---: |
+| ![Before — Tavern Interior](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/before_tavern.jpg) | ![After — Tavern Interior](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/after_tavern.jpg) |
+| ![Before — Lantern & Workbench](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/before_lantern.jpg) | ![After — Lantern & Workbench](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/after_lantern.jpg) |
+
 ---
 
 ## English

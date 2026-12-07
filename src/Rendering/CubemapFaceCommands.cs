@@ -38,19 +38,20 @@ namespace TSDynamicLights.Rendering
         }
 
         public static void AddMesh(CommandBuffer[] faces, MaterialPropertyBlock properties, Mesh mesh, int submesh,
-            Material material, int rendererIndex, int offset, int faceStride, ComputeBuffer transforms, GraphicsBuffer args)
+            Material material, int shaderPass, int rendererIndex, int offset, int faceStride, ComputeBuffer transforms, GraphicsBuffer args)
         {
+            properties.Clear();
             properties.SetBuffer(MasterTransforms, transforms);
             for (int face = 0; face < 6; ++face)
             {
                 properties.SetInt(MeshOffset, offset + face * faceStride);
-                faces[face].DrawMeshInstancedIndirect(mesh, submesh, material, 0, args,
+                faces[face].DrawMeshInstancedIndirect(mesh, submesh, material, shaderPass, args,
                     (rendererIndex * 6 + face) * GraphicsBuffer.IndirectDrawIndexedArgs.size, properties);
             }
         }
 
         public int Render(Camera camera, Vector3 eye, float range, RenderTexture boardTarget,
-            RenderTexture boardDepth, Mesh floor, Material floorMaterial, int faceMask,
+            RenderTexture boardDepth, Mesh floor, Material floorMaterial, int floorPass, int faceMask,
             CommandBuffer[] boardFaces, MiniatureCasters minis, LightEntry light, Material miniatureMaterial,
             Func<RenderTexture> ensureMiniatureTarget, Func<int, RenderTexture> getDepthForSize)
         {
@@ -67,7 +68,7 @@ namespace TSDynamicLights.Rendering
                 else if (eye.y < -1.05f) floorFaceMask &= ~(1 << 3);
 
                 _floor.DrawMesh(floor, Matrix4x4.TRS(new Vector3(eye.x, -0.5f, eye.z), Quaternion.identity,
-                    new Vector3(range * 4f, 1f, range * 4f)), floorMaterial, 0, 0);
+                    new Vector3(range * 4f, 1f, range * 4f)), floorMaterial, 0, floorPass);
             }
 
             if (!UsesCamera)

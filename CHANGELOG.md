@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.2.5
+
+### English
+#### Highlights
+- **Complete Prop & Clutter Shadows in PCSS Mode**: Crates, chests, tabletops, furniture, and small table clutter now cast full, crisp dynamic shadows from every direction — matching Native lighting while keeping soft PCSS penumbras.
+- **Instant Shadow Updates in Build Mode**: Placing, moving, or deleting tiles and props — or toggling Hide Volumes — now updates nearby static light shadows automatically.
+
+#### Fixes & Improvements
+- **Fixed Missing Directional Shadows**: Resolved a regression that dropped shadow casters selectively on certain faces and prop types in Custom / PCSS mode.
+- **No Light Bleed Through Close Props & Tables**: Improved shadow capture around lanterns, candles, and wall sconces so wide tabletops, nearby chests, open crates, and thin props block light accurately right up to the contact edge.
+- **Hide Volume & Non-Shadow Prop Parity**: Hidden rooms and non-shadow-casting sub-objects (such as lantern glass or flame glows) are now skipped cleanly just like Native TaleSpire lighting.
+- **Before / After Showcase**: Added Before / After screenshots to `README.md`.
+
+---
+
+### Русский
+#### Главное
+- **Полные тени от пропов и мелочовки в режиме PCSS**: ящики, сундуки, столы, мебель и мелкие предметы на столах теперь стабильно отбрасывают чёткие мягкие тени со всех сторон — как в нативном освещении, но с плавной полутенью PCSS.
+- **Мгновенное обновление теней в режиме строительства**: установка, перемещение и удаление тайлов и пропов, а также переключение зон скрытия теперь сразу обновляют тени ближайших светильников.
+
+#### Исправления и улучшения
+- **Исправлены пропадающие тени от объектов**: устранена ошибка, из-за которой часть пропов и направлений вокруг источника выборочно не попадала в карту теней в режиме PCSS.
+- **Убраны засветы сквозь столы и близкие объекты**: улучшен захват геометрии рядом с фонарями, свечами и факелами — широкие столешницы, сундуки, открытые ящики и мелкие предметы на столах корректно перекрывают свет прямо от линии контакта.
+- **Совпадение с нативными правилами скрытия**: скрытые зоны и не отбрасывающие тени детали (стёкла фонарей, свечение огня) теперь игнорируются точно так же, как в штатном освещении TaleSpire.
+- **Скриншоты «До / После»**: в `README.md` добавлены сравнения освещения до и после установки мода.
+
+---
+
 ## v0.2.4
 
 ### English

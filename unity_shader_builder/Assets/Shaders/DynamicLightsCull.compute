@@ -1,0 +1,124 @@
+#pragma kernel CullToCubeFaces
+
+struct CullingWorkgroupData
+{
+    uint Count;
+    uint IdOffset;
+    uint MeshRendererIndex;
+    uint OptionsMask;
+};
+
+struct ZoneBounds
+{
+    float3 Center;
+    float3 Extents;
+};
+
+struct PlaceableGpuIdentifier
+{
+    uint ShaderStateId;
+    uint Data1;
+    uint Data2;
+};
+
+struct ShaderState
+{
+    float PrimaryAnimTimeOffset;
+    float AdditiveAnimTimeOffset;
+    uint PackedState0;
+    uint PackedState1;
+};
+
+struct InstanceMatrix
+{
+    float4 Col0;
+    float4 Col1;
+    float4 Col2;
+    float4 Col3;
+};
+
+// Per-zone buffers bound directly by TaleSpire's ZoneGpuState.Cull(kernelId, compute, null).
+StructuredBuffer<InstanceMatrix> TS_Zone_TransformBuffer;
+StructuredBuffer<ZoneBounds> TS_Zone_BoundsBuffer;
+StructuredBuffer<PlaceableGpuIdentifier> TS_Zone_Identifiers;
+StructuredBuffer<CullingWorkgroupData> TS_Zone_CullingWorkgroupData;
+
+// Per-capture buffers bound by BoardOccluderCapture.
+StructuredBuffer<uint> TS_Zone_AssetMeshRendererOffsetBuffer;
+StructuredBuffer<ShaderState> TS_Zone_ShaderStateBuffer;
+RWStructuredBuffer<InstanceMatrix> TS_Zone_MasterTransformBuffer;
+RWBuffer<int> TS_Zone_Draw_IndirectArgsBuffer;
+
+// Per-light uniforms.
+float4 TS_Zone_CameraPosition; // xyz = shadow origin, w = cull range
+uint TS_Zone_CubeCullSectionSize; // per-face instance stride
+uint _DLFaceMask; // 6-bit mask of cubemap faces being rendered
+
+[numthreads(64, 1, 1)]
+void CullToCubeFaces(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    CullingWorkgroupData wg = TS_Zone_CullingWorkgroupData[groupId.x];
+    if (groupThreadId.x >= wg.Count)
+        return;
+
+    // Match Native SharedBatchRenderer: skip subassets with CastShadows == Off.
+    if ((wg.OptionsMask & 1u) == 0u)
+        return;
+
+    uint idx = dispatchThreadId.x - wg.IdOffset;
+    InstanceMatrix m = TS_Zone_TransformBuffer[idx];
+
+    // TaleSpire marks removed or inactive instances with NaN in matrix[0][0].
+    if (!(m.Col0.x == m.Col0.x))
+        return;
+
+    // Match Native SharedBatchRenderer: skip placeables hidden by active HideVolumes (ArePlaceablesHidden => (data & 3) != 0).
+    uint stateId = TS_Zone_Identifiers[idx].ShaderStateId;
+    uint packed0 = TS_Zone_ShaderStateBuffer[stateId].PackedState0;
+    if ((packed0 & 3u) != 0u)
+        return;
+
+    // Exact AABB-vs-light-sphere distance cull.
+    ZoneBounds b = TS_Zone_BoundsBuffer[idx];
+    float3 c = b.Center - TS_Zone_CameraPosition.xyz;
+    float3 e = b.Extents;
+    float3 nearest = max(float3(0.0, 0.0, 0.0), abs(c) - e);
+    float range = TS_Zone_CameraPosition.w;
+    if (dot(nearest, nearest) > range * range)
+        return;
+
+    // Exact AABB-vs-6-cubemap-face-pyramid intersection (necessary & sufficient for every 90-deg frustum).
+    // Small pad covers grazing/coplanar geometry and minor dynamic animation bounds drift.
+    float pad = 0.05;
+    float xLim = max(nearest.y, nearest.z) - e.x - pad;
+    float yLim = max(nearest.x, nearest.z) - e.y - pad;
+    float zLim = max(nearest.x, nearest.y) - e.z - pad;
+
+    uint mask = 0u;
+    if ( c.x >= xLim) mask |= 1u;  // +X (face 0)
+    if (-c.x >= xLim) mask |= 2u;  // -X (face 1)
+    if ( c.y >= yLim) mask |= 4u;  // +Y (face 2)
+    if (-c.y >= yLim) mask |= 8u;  // -Y (face 3)
+    if ( c.z >= zLim) mask |= 16u; // +Z (face 4)
+    if (-c.z >= zLim) mask |= 32u; // -Z (face 5)
+
+    mask &= _DLFaceMask;
+    if (mask == 0u)
+        return;
+
+    uint meshIdx = wg.MeshRendererIndex;
+    uint baseOffset = TS_Zone_AssetMeshRendererOffsetBuffer[meshIdx];
+
+    [unroll]
+    for (uint face = 0u; face < 6u; ++face)
+    {
+        if ((mask & (1u << face)) != 0u)
+        {
+            uint argIndex = (meshIdx * 6u + face) * 5u + 1u;
+            int slot;
+            InterlockedAdd(TS_Zone_Draw_IndirectArgsBuffer[argIndex], 1, slot);
+            uint dst = baseOffset + face * TS_Zone_CubeCullSectionSize + (uint)slot;
+            TS_Zone_MasterTransformBuffer[dst] = m;
+        }
+    }
+}
