@@ -18,9 +18,11 @@ namespace TSDynamicLights
     {
         public const string PluginGuid = "com.akmen.talespire.dynamiclights";
         public const string PluginName = "TSDynamicLights";
-        public const string Version = "0.2.5";
+        public const string Version = "0.2.6";
         private ConfigEntry<KeyCode> _menuKey;
         private ConfigEntry<string> _uiLanguage;
+        private ConfigEntry<float> _windowX;
+        private ConfigEntry<float> _windowY;
         private ConfigEntry<int> _shadowRefreshRate;
         private ConfigEntry<int> _shadowResolution;
         private ConfigEntry<LightingBackend> _lightingBackend;
@@ -48,6 +50,8 @@ namespace TSDynamicLights
             _menuKey = Config.Bind("Управление", "MenuKey", KeyCode.Delete, "Hotkey to open or close the Dynamic Lights window.");
             _uiLanguage = Config.Bind("General", "Language", "EN", new ConfigDescription(
                 "In-game UI language (EN or RU).", new AcceptableValueList<string>("EN", "RU")));
+            _windowX = Config.Bind("UI", "WindowX", -1f, "Saved window X position (-1 = default left-center).");
+            _windowY = Config.Bind("UI", "WindowY", -1f, "Saved window Y position (-1 = default left-center).");
             _lightingBackend = Config.Bind("Рендер", "LightingBackend", LightingBackend.Custom,
                 "Local lighting render backend: Custom (PCSS shadow maps) or Native (TaleSpire / Unity lights).");
             if (_lightingBackend.Value is not (LightingBackend.Custom or LightingBackend.Native))
@@ -66,7 +70,8 @@ namespace TSDynamicLights
             _store = new BoardLightStore(Path.Combine(Paths.ConfigPath, "TSDynamicLights", "boards"), Logger);
             _lightSession = new LightSyncSession(_store, Logger);
             _lightSync = new LightPhotonSync(_lightSession, Logger);
-            _editor = new LightEditor(_store, _lightingBackend, _shadowRefreshRate, _shadowResolution, _uiLanguage, Logger);
+            _editor = new LightEditor(_store, _lightingBackend, _shadowRefreshRate, _shadowResolution,
+                _uiLanguage, _windowX, _windowY, Logger);
             _deleteBinding = new MenuDeleteBinding(_menuKey, () => _editor?.SuppressEscape == true, Logger);
             _nativeRenderer = new NativeLightRenderer(() => _shadowDistance.Value, () => _lightDistance.Value);
             _loginBadge = new LoginModBadge(PluginName, Version, Logger);
@@ -144,6 +149,7 @@ namespace TSDynamicLights
                 _editor.Toggle(camera != null);
 
             _editor.SetBoardAvailable(camera != null);
+            _editor.SyncBlocker();
             useGUILayout = _editor.IsOpen;
             var lights = canEdit ? _store.Lights : _lightSession.Remote;
             var backend = _lightingBackend.Value;
@@ -181,6 +187,7 @@ namespace TSDynamicLights
 
         private void OnDisable()
         {
+            try { _editor?.Close(); } catch { }
             try { _nativeRenderer?.Clear(); } catch { }
             try { ReleaseCustomRenderer(); } catch { }
             _activeBackend = null;

@@ -25,6 +25,7 @@ GM-controlled multiplayer dynamic lighting editor for **TaleSpire** (BepInEx 5 +
 ### Controls
 - **`Delete`** — Open / close the `TSDynamicLights` menu (`Esc` cancels active placement/dragging or closes the menu). Rebindable via your mod manager's **Config editor**.
 - **LMB** — Place, move, aim, or select lights on the board; drag the **X / Y / Z** arrows or rotation rings to adjust the selected light (`RMB` / `Esc` cancels).
+- **RMB on slider** — Reset any slider to its default value.
 
 ### Installation
 - Install via **Gale** or **r2modman** directly from Thunderstore, or import the `.zip` from [GitHub Releases](https://github.com/G4ndja/TSDynamicLights/releases) as a local mod.
@@ -46,6 +47,7 @@ GM-controlled multiplayer dynamic lighting editor for **TaleSpire** (BepInEx 5 +
 ### Управление
 - **`Delete`** — открыть / закрыть меню `TSDynamicLights` (`Esc` отменяет текущее действие или закрывает меню). Клавишу можно переназначить в **Config editor** менеджера модов.
 - **ЛКМ** — установка, перемещение, наведение и выбор светильников на доске; перетаскивание стрелок или колец **X / Y / Z** редактирует выбранный источник (`ПКМ` / `Esc` — отмена).
+- **ПКМ по ползунку** — сброс параметра к значению по умолчанию.
 
 ### Установка
 - Установите через **Gale** или **r2modman** из Thunderstore либо импортируйте `.zip` из [GitHub Releases](https://github.com/G4ndja/TSDynamicLights/releases) как локальный мод.

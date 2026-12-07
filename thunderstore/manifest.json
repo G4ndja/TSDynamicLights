@@ -1,6 +1,6 @@
 {
   "name": "TSDynamicLights",
-  "version_number": "0.2.5",
+  "version_number": "0.2.6",
   "website_url": "https://github.com/G4ndja/TSDynamicLights",
   "description": "Vibecoded multiplayer dynamic lighting mod for TaleSpire. Place point lights, flickering torches, and spotlights with soft PCSS or calibrated native shadows, live 3D gizmos, and automatic GM-to-player sync. EN/RU UI.",
   "dependencies": [

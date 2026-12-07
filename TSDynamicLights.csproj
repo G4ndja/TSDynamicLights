@@ -5,7 +5,7 @@
     <LangVersion>9.0</LangVersion>
     <AssemblyName>TSDynamicLights</AssemblyName>
     <RootNamespace>TSDynamicLights</RootNamespace>
-    <Version>0.2.5</Version>
+    <Version>0.2.6</Version>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <Optimize>true</Optimize>

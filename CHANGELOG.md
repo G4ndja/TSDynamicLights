@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.2.6
+
+### English
+#### Highlights
+- **Redesigned Menu Matching TSCustomLut Style**: Unified dark-slate card layout with crisp 1px borders, framed segmented buttons, sleek circular sliders with active fill, version header, and zero clipped text.
+- **No More Click-Through or Accidental Camera Zoom**: Scrolling the lights list or clicking anywhere inside the menu now cleanly blocks TaleSpire camera zoom and clicks behind the window.
+
+#### Fixes & Improvements
+- **Tactile Toggle Buttons**: Replaced legacy checkboxes for light power (`ON / OFF`), **Torch Flicker**, and **Casts Shadows** with clear framed toggle buttons.
+- **Right-Click Slider Reset & Color Presets**: Right-click any slider (or its label/value) to reset to default, and pick from 6 quick tabletop lighting color presets with one click.
+- **Saved Window Position & Collapsible Graphics Card**: Remembers window position between sessions and lets GMs collapse the Local Graphics card for extra workspace.
+
+---
+
+### Русский
+#### Главное
+- **Обновлённый интерфейс в стиле TSCustomLut**: единый тёмный стиль карточек с чёткими рамками 1px, обрамлёнными кнопками, аккуратными круглыми ползунками с заливкой прогресса, версией в шапке и без обрезания шрифта.
+- **Полная блокировка кликов и скролла камеры**: прокрутка списков и клики по меню больше не отдаляют камеру и не прокликивают интерфейс или доску насквозь.
+
+#### Исправления и улучшения
+- **Кнопки-переключатели вместо галочек**: питание светильника (`ВКЛ / ВЫКЛ`), **Факел** и **Тени** переведены на удобные тактильные кнопки с подсветкой активного состояния.
+- **Сброс ползунков по ПКМ и пресеты цветов**: правый клик по любому ползунку сбрасывает значение по умолчанию, плюс добавлены 6 быстрых пресетов цвета света в один клик.
+- **Сохранение позиции окна и сворачиваемый блок графики**: положение окна запоминается между запусками, а секцию локальной графики можно свернуть для удобства работы со светильниками.
+
+---
+
 ## v0.2.5
 
 ### English
