@@ -442,7 +442,7 @@ namespace TSDynamicLights.Rendering
         }
 
         private static Vector3 TorchOrigin(LightEntry light, double now) => light.IsTorch
-            ? light.Position + TorchFlicker.Offset(light.Id, (float)now) : light.Position;
+            ? light.Position + light.Motion.GetOffset(light.Id, (float)now) : light.Position;
 
         private static bool TorchMoved(Slot slot, LightEntry light, double now) =>
             light.IsTorch && Due(now, slot.NextTorchCapture) &&

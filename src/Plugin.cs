@@ -40,6 +40,8 @@ namespace TSDynamicLights
         private MenuDeleteBinding _deleteBinding;
         private AssetBundle _bundle;
         private Guid _boardId;
+        private Guid _requestedBoard;
+        private float _retryCustomAt;
 
         private void Awake()
         {
@@ -72,42 +74,68 @@ namespace TSDynamicLights
             _lightSync = new LightPhotonSync(_lightSession, Logger);
             _editor = new LightEditor(_store, _lightingBackend, _shadowRefreshRate, _shadowResolution,
                 _uiLanguage, _windowX, _windowY, Logger);
-            _deleteBinding = new MenuDeleteBinding(_menuKey, () => _editor?.SuppressEscape == true, Logger);
             _nativeRenderer = new NativeLightRenderer(() => _shadowDistance.Value, () => _lightDistance.Value);
             _loginBadge = new LoginModBadge(PluginName, Version, Logger);
-            SetLightingBackend(_lightingBackend.Value);
+            ValidateDistance(_shadowDistance);
+            ValidateDistance(_lightDistance);
             Logger.LogInfo($"{PluginName} {Version} initialized. Open with {_menuKey.Value}.");
+        }
+
+        private static void ValidateDistance(ConfigEntry<float> setting)
+        {
+            if (!float.IsFinite(setting.Value)) setting.Value = (float)setting.DefaultValue;
+        }
+
+        private void OnEnable()
+        {
+            if (_menuKey != null)
+                _deleteBinding ??= new MenuDeleteBinding(_menuKey, () => _editor?.SuppressEscape == true, Logger);
         }
 
         private void SetLightingBackend(LightingBackend backend)
         {
             if (_activeBackend == backend) return;
-            _activeBackend = backend;
-            Logger.LogInfo($"Lighting backend: {backend}");
             if (backend == LightingBackend.Native)
             {
                 ReleaseCustomRenderer();
+                _activeBackend = LightingBackend.Native;
+                _retryCustomAt = 0f;
+                Logger.LogInfo("Lighting backend: Native");
                 return;
             }
-
-            _nativeRenderer.Clear();
+            if (Time.unscaledTime < _retryCustomAt) return;
             try
             {
                 using var stream = GetType().Assembly.GetManifestResourceStream("TSDynamicLights.assets.bundles.tsdynamiclights_shaders.bundle");
                 if (stream == null) throw new InvalidDataException("Embedded lighting shaders missing.");
-                _bundle = AssetBundle.LoadFromStream(stream);
+                // The resource stream is disposed at the end of this block. Unity
+                // may access LoadFromStream data for the entire bundle lifetime.
+                var bytes = new byte[checked((int)stream.Length)];
+                for (int offset = 0; offset < bytes.Length;)
+                {
+                    int read = stream.Read(bytes, offset, bytes.Length - offset);
+                    if (read == 0) throw new EndOfStreamException();
+                    offset += read;
+                }
+                _bundle = AssetBundle.LoadFromMemory(bytes);
                 var shader = _bundle?.LoadAsset<Shader>("Assets/Shaders/DynamicLights.shader");
-                if (shader == null || !shader.isSupported) throw new InvalidDataException("Deferred lighting shader unavailable.");
+                if (shader == null || !shader.isSupported || shader.passCount < 4) throw new InvalidDataException("Deferred lighting shader unavailable.");
                 var cullCompute = _bundle?.LoadAsset<ComputeShader>("Assets/Shaders/DynamicLightsCull.compute");
                 if (cullCompute == null)
                     Logger.LogWarning("Custom board culling compute shader not found in bundle; falling back to TaleSpire culler.");
                 _renderer = new LightRenderer(shader, () => _shadowDistance.Value, () => _lightDistance.Value);
                 _shadows = new ShadowCache(_shadowResolution.Value, shader, cullCompute, Logger);
+                _activeBackend = LightingBackend.Custom;
+                _nativeRenderer.Clear();
+                _retryCustomAt = 0f;
+                Logger.LogInfo("Lighting backend: Custom");
             }
             catch (Exception ex)
             {
                 ReleaseCustomRenderer();
-                Logger.LogError($"Custom lighting renderer initialization: {ex.Message}");
+                _activeBackend = LightingBackend.Native;
+                if (_retryCustomAt == 0f) Logger.LogWarning($"Using Native until custom lighting recovers: {ex.Message}");
+                _retryCustomAt = Time.unscaledTime + 30f;
             }
         }
 
@@ -130,11 +158,15 @@ namespace TSDynamicLights
                 BoardSessionManager.BoardPresentation != null && CameraController.HasInstance;
             Guid current = ready ? (Guid)BoardSessionManager.CurrentBoardInfo.Id.Value : Guid.Empty;
             bool boardAvailable = true;
-            if (_boardId != current)
+            if (_requestedBoard != current)
             {
+                _requestedBoard = current;
                 _editor.OnBoardChanged();
                 _shadows?.UseBoard(null);
                 _nativeRenderer.Clear();
+            }
+            if (_boardId != current)
+            {
                 if (_store.SwitchBoard(current)) _boardId = current;
                 else boardAvailable = false;
             }
@@ -144,17 +176,21 @@ namespace TSDynamicLights
             bool canEdit = camera != null && _store.CanEdit && LocalClient.HasInstance && LocalClient.IsInGmMode && !_lightSession.Following;
             _editor.SetEditingAccess(canEdit, _lightSession.Remote?.Count);
             KeyCode menuKey = _menuKey.Value;
-            if (Input.GetKeyDown(menuKey) && !IsTextInputFocused() &&
-                (menuKey != KeyCode.Delete || (_deleteBinding.Ready && !_editor.EditingText)))
+            if (Input.GetKeyDown(menuKey) && !_editor.EditingText && !IsTextInputFocused() &&
+                (menuKey != KeyCode.Delete || _deleteBinding?.Ready == true))
                 _editor.Toggle(camera != null);
 
             _editor.SetBoardAvailable(camera != null);
             _editor.SyncBlocker();
             useGUILayout = _editor.IsOpen;
             var lights = canEdit ? _store.Lights : _lightSession.Remote;
-            var backend = _lightingBackend.Value;
-            SetLightingBackend(backend);
-            if (backend == LightingBackend.Native)
+            bool customRequested = _lightingBackend.Value == LightingBackend.Custom;
+            bool compatible = camera != null && camera.actualRenderingPath == RenderingPath.DeferredShading &&
+                SystemInfo.supportsComputeShaders && SystemInfo.supportsInstancing;
+            // A missing camera during transitions must not trigger a bundle reload.
+            if (camera != null)
+                SetLightingBackend(customRequested && compatible ? LightingBackend.Custom : LightingBackend.Native);
+            if (_activeBackend == LightingBackend.Native)
                 _nativeRenderer.Render(camera, lights);
             else if (_renderer != null)
             {
@@ -163,7 +199,8 @@ namespace TSDynamicLights
                 _shadows.SetRefreshRate(_shadowRefreshRate.Value);
                 _renderer.Render(camera, lights, _shadows);
             }
-            _editor.RendererStatus(camera, _renderer, _shadows, _nativeRenderer);
+            _editor.RendererStatus(camera, _renderer, _shadows, _nativeRenderer,
+                _activeBackend == LightingBackend.Native);
         }
 
         private static bool IsTextInputFocused()
@@ -187,7 +224,13 @@ namespace TSDynamicLights
 
         private void OnDisable()
         {
-            try { _editor?.Close(); } catch { }
+            try { _editor?.Close(); } catch (Exception ex) { Logger.LogWarning(ex.Message); }
+            try { _store?.Flush(); } catch (Exception ex) { Logger.LogWarning(ex.Message); }
+            try { _lightSync?.Dispose(); } catch (Exception ex) { Logger.LogWarning(ex.Message); }
+            try { _deleteBinding?.Dispose(); } catch (Exception ex) { Logger.LogWarning(ex.Message); }
+            _deleteBinding = null;
+            useGUILayout = false;
+            _retryCustomAt = 0f;
             try { _nativeRenderer?.Clear(); } catch { }
             try { ReleaseCustomRenderer(); } catch { }
             _activeBackend = null;

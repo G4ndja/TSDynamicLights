@@ -228,7 +228,7 @@ namespace TSDynamicLights.Rendering
                 bool torch = light.IsTorch;
                 if (torch)
                 {
-                    TorchFlicker.Sample(light.Id, time, color, linear, out Vector3 torchOffset, out Color flickerColor,
+                    TorchFlicker.Sample(light, time, color, linear, out Vector3 torchOffset, out Color flickerColor,
                         out float flickerIntensity);
                     pos += torchOffset;
                     color = flickerColor;

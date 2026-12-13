@@ -61,7 +61,9 @@ public static partial class LightChecks
         var store = new BoardLightStore(dir, Log);
         Check(store.SwitchBoard(board) && store.CanEdit, "open new board");
         var light = store.Add(LightKind.Spot, Vector3.one);
+        Check(light.Height == 3f && light.Range == 15f && light.Intensity == 12f, "spot defaults");
         light.Name = "Фонарь";
+        Check(!store.EncodeSnapshot().Contains("Motion"), "no runtime cache in network snapshot");
         Check(store.Flush(), "save");
         Check(store.SwitchBoard(other) && store.Lights.Count == 0, "isolate boards");
         Check(store.SwitchBoard(board) && store.Lights[0].Name == light.Name, "load Unicode");

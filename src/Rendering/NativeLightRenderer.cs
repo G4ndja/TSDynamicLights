@@ -41,7 +41,7 @@ namespace TSDynamicLights.Rendering
             _seen.Clear();
             GeometryUtility.CalculateFrustumPlanes(camera, _planes);
             Vector3 cameraPosition = camera.transform.position;
-            bool shadowsEnabled = QualitySettings.shadows != ShadowQuality.Disable;
+            bool shadowsEnabled = QualitySettings.shadows != ShadowQuality.Disable && QualitySettings.shadowDistance > 0f;
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             bool legacyIntensity = linear && !GraphicsSettings.lightsUseLinearIntensity;
             float time = Time.unscaledTime;
@@ -111,7 +111,7 @@ namespace TSDynamicLights.Rendering
             Color workingColor = linear ? light.Color.linear : light.Color;
             if (light.IsTorch)
             {
-                TorchFlicker.Sample(light.Id, time, workingColor, linear, out Vector3 offset,
+                TorchFlicker.Sample(light, time, workingColor, linear, out Vector3 offset,
                     out Color flickerColor, out float flickerIntensity);
                 position += offset;
                 workingColor = flickerColor;
@@ -185,6 +185,7 @@ namespace TSDynamicLights.Rendering
 
         public void Clear()
         {
+            if (_instances.Count == 0 && _seen.Count == 0) return;
             foreach (var instance in _instances.Values) Release(instance);
             _instances.Clear();
             _seen.Clear();

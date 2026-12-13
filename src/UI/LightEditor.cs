@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
 using BepInEx.Configuration;
@@ -75,6 +76,11 @@ namespace TSDynamicLights
         private readonly LightTransformGizmo _gizmo = new LightTransformGizmo();
         private readonly WindowInputBlocker _inputBlocker = new WindowInputBlocker();
         private readonly CachedValueString[] _sliderCache = new CachedValueString[MaxCachedSliders];
+        private readonly GUI.WindowFunction _drawWindow;
+        private readonly List<(string Name, string Suffix, string Text)> _listLabels =
+            new List<(string, string, string)>();
+        private readonly GUILayoutOption[][] _listHeights = new GUILayoutOption[5][];
+        private bool _nativeActive;
         private readonly int _windowId = "TSDynamicLights.Editor".GetHashCode();
 
         private Rect _window = new Rect(24f, 90f, 396f, 540f);
@@ -133,6 +139,9 @@ namespace TSDynamicLights
             ManualLogSource log)
         {
             _store = store;
+            _drawWindow = DrawWindow;
+            for (int i = 0; i < _listHeights.Length; i++)
+                _listHeights[i] = new[] { GUILayout.Height(Mathf.Min(116f, (i + 1) * 26f + 4f)) };
             _lightingBackend = lightingBackend;
             _shadowRefreshRate = shadowRefreshRate;
             _shadowResolution = shadowResolution;
@@ -204,12 +213,11 @@ namespace TSDynamicLights
 
         public void SetBoardAvailable(bool ready)
         {
-            if (!ready) FinishGizmo();
+            if (!ready && _ready) FinishGizmo();
             if (!_ready && ready && _open) ClaimTool();
             _ready = ready;
             if (_open && Input.GetKeyDown(KeyCode.Escape) && !InputFieldManager.IsInputFieldActive())
             {
-                _escapedFrame = Time.frameCount;
                 Back();
             }
         }
@@ -218,6 +226,8 @@ namespace TSDynamicLights
         {
             FinishGizmo();
             ReleaseTool();
+            _listLabels.Clear();
+            _listScroll = Vector2.zero;
             Select(null);
             _mode = ActionMode.None;
             _notice = null;
@@ -232,6 +242,7 @@ namespace TSDynamicLights
             _mode = ActionMode.None;
             _editingText = false;
             _clearFocusRequested = false;
+            _confirmRemove = false;
             if (wasOpen && GUIUtility.hotControl != 0)
                 GUIUtility.hotControl = 0;
             if (_positionDirty)
@@ -242,6 +253,9 @@ namespace TSDynamicLights
 
         internal void Back()
         {
+            // TaleSpire can dispatch Back before the same Esc reaches LateUpdate.
+            if (_escapedFrame == Time.frameCount) return;
+            _escapedFrame = Time.frameCount;
             if (_editingText)
             {
                 _editingText = false;
@@ -256,6 +270,7 @@ namespace TSDynamicLights
         {
             FinishGizmo();
             _previousTool = null;
+            _confirmRemove = false;
             _mode = ActionMode.None;
             _open = false;
             _editingText = false;
@@ -411,7 +426,7 @@ namespace TSDynamicLights
 
         public void BoardClick(CameraController.CameraClickEvent click)
         {
-            if (!_ready || !_canEdit || !CameraController.HasInstance) return;
+            if (!_open || !_ready || !_canEdit || !CameraController.HasInstance) return;
             Vector2 mouse = new Vector2(click.position.x, Screen.height - click.position.y);
             var interaction = click.interactionType;
             if (DraggingGizmo)
@@ -480,12 +495,13 @@ namespace TSDynamicLights
             if (_gizmo.End(cancel)) _store.Changed();
         }
 
-        public void RendererStatus(Camera camera, LightRenderer renderer, ShadowCache shadows, NativeLightRenderer nativeRenderer)
+        public void RendererStatus(Camera camera, LightRenderer renderer, ShadowCache shadows, NativeLightRenderer nativeRenderer, bool nativeActive)
         {
             _camera = camera;
             _renderer = renderer;
             _shadows = shadows;
             _nativeRenderer = nativeRenderer;
+            _nativeActive = nativeActive;
         }
 
         public void Draw()
@@ -504,7 +520,7 @@ namespace TSDynamicLights
             float prevX = _window.x;
             float prevY = _window.y;
 
-            _window = GUI.Window(_windowId, _window, DrawWindow, string.Empty, _winStyle);
+            _window = GUI.Window(_windowId, _window, _drawWindow, string.Empty, _winStyle);
             EnsureWindowPosition();
 
             if (Mathf.Abs(_window.x - prevX) > 0.1f || Mathf.Abs(_window.y - prevY) > 0.1f)
@@ -562,7 +578,10 @@ namespace TSDynamicLights
             {
                 GUILayout.Space(7f);
                 GUILayout.BeginVertical(_cardStyle);
-                GUILayout.Label(T("Open a board to configure lights.", "Открой доску, чтобы настроить свет."), _mutedStyle);
+                GUILayout.Label(_store.Error != null
+                    ? T("Waiting to save the previous board. Retrying automatically.",
+                        "Не удалось сохранить прошлую доску. Повторяем запись.")
+                    : T("Open a board to configure lights.", "Открой доску, чтобы настроить свет."), _mutedStyle);
                 GUILayout.EndVertical();
             }
             else if (!_canEdit)
@@ -600,29 +619,24 @@ namespace TSDynamicLights
             string warning = null;
             if (_camera != null)
             {
-                if (!native && _camera.actualRenderingPath != RenderingPath.DeferredShading)
-                    warning = T("Requires Deferred rendering.", "Нужен Deferred-рендер доски.");
-                else if (!native && _renderer == null)
-                    warning = T("Lighting shader unavailable.", "Шейдер освещения недоступен.");
-                else
+                int shadowed = _nativeActive ? _nativeRenderer.Shadowed : _renderer?.Shadowed ?? 0;
+                int visible = _nativeActive ? _nativeRenderer.Visible : _renderer?.Visible ?? 0;
+                if (shadowed != _cachedShadowed || visible != _cachedVisible || ru != _cachedGraphicsRu)
                 {
-                    int shadowed = native ? _nativeRenderer.Shadowed : _renderer.Shadowed;
-                    int visible = native ? _nativeRenderer.Visible : _renderer.Visible;
-                    if (shadowed != _cachedShadowed || visible != _cachedVisible || ru != _cachedGraphicsRu)
-                    {
-                        _cachedShadowed = shadowed;
-                        _cachedVisible = visible;
-                        _cachedGraphicsRu = ru;
-                        _cachedStatusCompact = ru
-                            ? $"{shadowed} теней · {visible} в кадре"
-                            : $"{shadowed} shadowed · {visible} in view";
-                    }
-                    GUILayout.Label(_cachedStatusCompact, shadowed > 0 ? _statusCountStyle : _statusMutedStyle, OptH20);
-                    if (native && QualitySettings.shadows == ShadowQuality.Disable)
-                        warning = T("Shadows are disabled in TaleSpire graphics settings.", "Тени отключены в настройках графики TaleSpire.");
-                    else if (!native && _shadows != null && !_shadows.Available)
-                        warning = T("Shadow maps unavailable.", "Карты теней недоступны.");
+                    _cachedShadowed = shadowed;
+                    _cachedVisible = visible;
+                    _cachedGraphicsRu = ru;
+                    _cachedStatusCompact = ru
+                        ? $"{shadowed} теней · {visible} в кадре"
+                        : $"{shadowed} shadowed · {visible} in view";
                 }
+                GUILayout.Label(_cachedStatusCompact, shadowed > 0 ? _statusCountStyle : _statusMutedStyle, OptH20);
+                if (_nativeActive && !native)
+                    warning = T("PCSS unavailable. Using Native lighting.", "PCSS недоступен. Работает нативный свет.");
+                else if (_nativeActive && (QualitySettings.shadows == ShadowQuality.Disable || QualitySettings.shadowDistance <= 0f))
+                    warning = T("Shadows are disabled in TaleSpire graphics settings.", "Тени отключены в настройках графики TaleSpire.");
+                else if (!native && _shadows != null && !_shadows.Available)
+                    warning = T("Shadow maps unavailable.", "Карты теней недоступны.");
             }
 
             GUILayout.Space(5f);
@@ -682,7 +696,8 @@ namespace TSDynamicLights
         {
             GUILayout.BeginVertical(_cardStyle);
             if (_store.Error != null)
-                GUILayout.Label(_store.Error, _mutedStyle);
+                GUILayout.Label(T("Cannot read this board’s lights. The file is protected.",
+                    "Не удалось прочитать светильники. Файл защищён от перезаписи."), _mutedStyle);
             else
             {
                 int recv = _receivedLights ?? -1;
@@ -730,7 +745,9 @@ namespace TSDynamicLights
                 ActionMode.Aim => T("LMB on target point. RMB / Esc to exit aiming.", "ЛКМ по цели луча. ПКМ / Esc — выйти."),
                 _ => null
             };
-            string banner = _store.Error ?? _notice ?? hint;
+            string banner = _store.Error != null
+                ? T("Save failed. Retrying automatically.", "Не удалось сохранить. Повторяем запись.")
+                : _notice ?? hint;
             if (banner != null)
             {
                 GUILayout.Space(5f);
@@ -746,10 +763,11 @@ namespace TSDynamicLights
             }
             else
             {
-                float scrollH = Mathf.Min(116f, count * 26f + 4f);
+                while (_listLabels.Count < count) _listLabels.Add(default);
+                if (_listLabels.Count > count) _listLabels.RemoveRange(count, _listLabels.Count - count);
                 GUILayout.BeginVertical(_subCardStyle);
                 _listScroll = GUILayout.BeginScrollView(_listScroll, false, false, GUIStyle.none,
-                    GUI.skin.verticalScrollbar, GUI.skin.scrollView, GUILayout.Height(scrollH));
+                    GUI.skin.verticalScrollbar, GUI.skin.scrollView, _listHeights[Math.Min(count, _listHeights.Length) - 1]);
                 for (int i = 0; i < count; ++i)
                 {
                     var light = _store.Lights[i];
@@ -762,9 +780,11 @@ namespace TSDynamicLights
                         : (light.Kind == LightKind.Spot
                             ? T("  ·  Spot", "  ·  Прож.")
                             : (light.Torch ? T("  ·  Torch", "  ·  Факел") : string.Empty));
-                    string label = suffix.Length == 0 ? light.Name : light.Name + suffix;
+                    var label = _listLabels[i];
+                    if (label.Name != light.Name || label.Suffix != suffix)
+                        _listLabels[i] = label = (light.Name, suffix, suffix.Length == 0 ? light.Name : light.Name + suffix);
                     bool isSel = ReferenceEquals(light, _selected);
-                    if (GUILayout.Button(label, isSel ? _btnListSelectedStyle : _btnListStyle, OptH24))
+                    if (GUILayout.Button(label.Text, isSel ? _btnListSelectedStyle : _btnListStyle, OptH24))
                     {
                         Select(light);
                         _mode = ActionMode.None;
@@ -838,9 +858,9 @@ namespace TSDynamicLights
             // Sub-card: Light Parameters.
             GUILayout.Space(5f);
             GUILayout.BeginVertical(_subCardStyle);
-            dataChanged |= DrawSlider(0, T("Height", "Высота"), ref light.Height, -3f, 16f, 1.25f, "0.00");
-            dataChanged |= DrawSlider(1, T("Radius", "Радиус"), ref light.Range, 0.75f, 48f, 10f, "0.0");
-            dataChanged |= DrawSlider(2, T("Intensity", "Интенсивность"), ref light.Intensity, 0f, light.MaxIntensity, 5f, "0.0");
+            dataChanged |= DrawSlider(0, T("Height", "Высота"), ref light.Height, -3f, 16f, light.DefaultHeight, "0.00");
+            dataChanged |= DrawSlider(1, T("Radius", "Радиус"), ref light.Range, 0.75f, 48f, light.DefaultRange, "0.0");
+            dataChanged |= DrawSlider(2, T("Intensity", "Интенсивность"), ref light.Intensity, 0f, light.MaxIntensity, light.DefaultIntensity, "0.0");
 
             if (light.Kind == LightKind.Point)
             {
@@ -1126,6 +1146,8 @@ namespace TSDynamicLights
         private void Select(LightEntry light)
         {
             _selected = light;
+            _editingText = false;
+            _notice = null;
             _confirmRemove = false;
             _hex = light == null ? string.Empty : ColorUtility.ToHtmlStringRGB(light.Color);
             for (int i = 0; i < _sliderCache.Length; ++i)

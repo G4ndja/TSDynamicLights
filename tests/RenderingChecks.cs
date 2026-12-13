@@ -107,6 +107,23 @@ public static partial class LightChecks
         candidates.Clear();
         Tick();
         Check(depths.Count == 0 && plans.Count == 0, "release idle buffers");
+        light.Enabled = true;
+        light.Torch = true;
+        TorchFlicker.Sample(light, 7f, Color.white, true, out Vector3 offset, out _, out _);
+        Check(light.Motion.GetOffset(light.Id, 7f) == offset && offset.magnitude <= TorchFlicker.MotionRadius,
+            "shadow and flame share the same bounded offset");
+        Check(light.Motion.GetOffset(light.Id, 9f) != offset, "torch animation advances");
+        var native = new NativeLightRenderer(() => 64, () => 120);
+        QualitySettings.shadows = ShadowQuality.All;
+        QualitySettings.shadowDistance = 0;
+        var lights = new List<LightEntry> { light };
+        native.Render(cam, lights);
+        Check(native.Visible == 1 && native.Shadowed == 0, "native lighting with shadows disabled");
+        QualitySettings.shadowDistance = 50;
+        native.Render(cam, lights);
+        Check(native.Shadowed == 1, "native shadows recover");
+        native.Clear();
+        Check(native.Visible == 0 && native.Shadowed == 0, "clear native");
         CreaturePresenter.Assets.Clear();
         Object.Destroy(mini);
         Object.Destroy(material);

@@ -13,8 +13,9 @@ namespace TSDynamicLights
             Rect viewport = Viewport();
             GUI.BeginGroup(viewport);
             Color previous = GUI.color;
-            foreach (var light in lights)
+            for (int i = 0; i < lights.Count; ++i)
             {
+                var light = lights[i];
                 if (!Project(camera, viewport.size, light.Position, out Vector2 centre) ||
                     !new Rect(0, 0, viewport.width, viewport.height).Contains(centre))
                     continue;
@@ -48,8 +49,9 @@ namespace TSDynamicLights
             cursor -= viewport.position;
             LightEntry selected = null;
             float maxDistance = 18f * 18f;
-            foreach (var light in lights)
+            for (int i = 0; i < lights.Count; ++i)
             {
+                var light = lights[i];
                 if (!Project(camera, viewport.size, light.Position, out Vector2 centre)) continue;
                 float distance = (cursor - centre).sqrMagnitude;
                 if (distance >= maxDistance) continue;

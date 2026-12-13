@@ -7,16 +7,40 @@ namespace TSDynamicLights
         public const float MotionRadius = 0.11f;
         private const float FlickerSpeed = 0.7f;
 
-        public static Vector3 Offset(string id, float time) => Offset(Seed(id), time);
+        // One sample per torch/time for face selection, capture and shading.
+        // Keep it on the light so board changes and deletions need no cache sweep.
+        internal struct Motion
+        {
+            private string _id;
+            private float _time;
+            private Vector3 _offset;
+            public Vector2 NoiseSeed { get; private set; }
 
-        public static void Sample(string id, float time, Color tint, bool linear,
+            public Vector3 GetOffset(string id, float time)
+            {
+                if (_id != id)
+                {
+                    _id = id;
+                    NoiseSeed = Seed(id);
+                    _time = float.NaN;
+                }
+                if (_time != time)
+                {
+                    _time = time;
+                    _offset = Offset(NoiseSeed, time);
+                }
+                return _offset;
+            }
+        }
+
+        public static void Sample(LightEntry light, float time, Color tint, bool linear,
             out Vector3 offset, out Color color, out float intensity)
         {
-            Vector2 seed = Seed(id);
+            offset = light.Motion.GetOffset(light.Id, time);
+            Vector2 seed = light.Motion.NoiseSeed;
             float flickerTime = time * FlickerSpeed;
             float flame = Noise(seed, flickerTime * 1.8f, 0f);
             float flutter = Noise(seed, flickerTime * 8.3f, 12f);
-            offset = Offset(seed, time);
             intensity = 1f + 0.13f * flame + 0.14f * flutter;
             float temperature = 3050f + 580f * flame + 420f * flutter;
             Color flameTint = Mathf.CorrelatedColorTemperatureToRGB(temperature);

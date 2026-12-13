@@ -13,6 +13,7 @@ namespace TSDynamicLights
         private const float DefaultEmitterRadius = 0.05f;
 
         public string Id;
+        [JsonIgnore] internal TorchFlicker.Motion Motion;
 
         [JsonIgnore] public float DefaultHeight => Kind == LightKind.Spot ? 3f : 1.25f;
         [JsonIgnore] public float DefaultIntensity => Kind == LightKind.Spot ? 12f : 5f;
