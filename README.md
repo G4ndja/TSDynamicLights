@@ -14,6 +14,7 @@
 - [TSDynamicWeatherEffects](https://thunderstore.io/c/talespire/p/TSModding/TSDynamicWeatherEffects/)
 - [TSCustomLut](https://thunderstore.io/c/talespire/p/TSModding/TSCustomLut/)
 - [TSTerrainGenerator](https://thunderstore.io/c/talespire/p/TSModding/TSTerrainGenerator/)
+- [TSDynamicFoV](https://thunderstore.io/c/talespire/p/TSModding/TSDynamicFoV/)
 
 ## English
 
