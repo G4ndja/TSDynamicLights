@@ -1,61 +1,71 @@
 # TSDynamicLights
 
-> ⚠️ **Vibecoded Mod** — Built with AI in Google Antigravity (MIT).  
-> ⚠️ **Vibecoded мод** — создан с ИИ в Google Antigravity (MIT).
+> **Vibecoded**
 
-| Before (Vanilla TaleSpire) | After (TSDynamicLights) |
+| Before / До | After / После |
 | :---: | :---: |
-| ![Before — Tavern Interior](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/before_tavern.jpg) | ![After — Tavern Interior](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/after_tavern.jpg) |
-| ![Before — Lantern & Workbench](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/before_lantern.jpg) | ![After — Lantern & Workbench](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/after_lantern.jpg) |
+| ![Tavern before](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/before_tavern.jpg) | ![Tavern after](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/after_tavern.jpg) |
+| ![Lantern and workbench before](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/before_lantern.jpg) | ![Lantern and workbench after](https://raw.githubusercontent.com/G4ndja/TSDynamicLights/main/docs/after_lantern.jpg) |
 
----
+**I recommend using this mod with my other mods!**
+
+**Рекомендую использовать с другими моими модами!**
+
+- [TSDynamicWeatherEffects](https://thunderstore.io/c/talespire/p/TSModding/TSDynamicWeatherEffects/)
+- [TSCustomLut](https://thunderstore.io/c/talespire/p/TSModding/TSCustomLut/)
+- [TSTerrainGenerator](https://thunderstore.io/c/talespire/p/TSModding/TSTerrainGenerator/)
 
 ## English
 
-GM-controlled multiplayer dynamic lighting editor for **TaleSpire** (BepInEx 5 + Photon).  
-**Place custom point lights, flickering torches, and directional spotlights with soft dynamic shadows from walls, props, and miniatures** — with **smooth, low-overhead performance** and an optional Native mode for lighter GPUs. Works great right out of the box.
+Light a tavern with flickering torches or aim a spotlight at a hidden door. **TSDynamicLights** lets the GM place lights directly on a TaleSpire board. Players with the mod see the GM’s lighting and choose their own graphics settings.
 
 ### Features
-- **Point Lights & Spotlights with 3D Gizmos**: Click any surface to place lights, then fine-tune position, height, radius, brightness, color (RGB / HEX), and spotlight aim using interactive **Move Axes** and **Rotate Rings** right on the board.
-- **Soft PCSS or Calibrated Native Shadows**: Switch live between **PCSS Map** (`256`–`2048`, contact-hardening soft shadows that react to tiles, props, and moving miniatures) and **Native** (TaleSpire's built-in Unity lighting calibrated to match brightness, great for macOS / lighter GPUs).
-- **Living Torch Flicker**: Toggle **Torch flicker** on any point light for warm, organic firelight sway and irregular flame flicker with selectable **30 Hz / 60 Hz** shadow updates.
-- **Automatic Multiplayer Sync & Per-Board Saving**: Only the Game Master edits board lighting; lights are saved per board in `BepInEx/config/TSDynamicLights/boards/` and automatically synced to every connected player over Photon.
-- **Clean EN / RU Menu**: Compact dark UI with live shadow-caster counter, personal local graphics settings for every player, and an instant **EN / RU** language switcher in the header.
+
+- **Point lights and spotlights.** Set height, radius, brightness and color. Pick a swatch, adjust RGB or enter a hex value. Turn on **Torch Flicker** for a point light to vary its position, brightness and warmth.
+- **Shadows.** Walls, props and moving miniatures cast shadows. Choose sharp or soft shadows for each light, or turn its shadows off.
+- **Local graphics.** Choose **PCSS Map** for adjustable softness, a map resolution from 256 to 2048 and a 30 or 60 Hz refresh setting. **Native** uses the game’s lights and shadow settings. If the custom renderer cannot start, the mod switches to Native.
+- **Board saves and multiplayer.** The GM’s lights are saved per board under `BepInEx/config/TSDynamicLights/boards/`. Players joining the board receive the current lighting automatically. Only the active GM can edit it.
 
 ### Controls
-- **`Delete`** — Open / close the `TSDynamicLights` menu (`Esc` cancels active placement/dragging or closes the menu). Rebindable via your mod manager's **Config editor**.
-- **LMB** — Place, move, aim, or select lights on the board; drag the **X / Y / Z** arrows or rotation rings to adjust the selected light (`RMB` / `Esc` cancels).
-- **RMB on slider** — Reset any slider to its default value.
+
+- **Delete** opens and closes the panel. Change **MenuKey** in your mod manager’s config editor. **EN / RU** switches the menu language.
+- As GM, choose **+ Point Light** or **+ Spotlight**, then left-click a surface. For a spotlight, click again to aim it.
+- Select a light on the board or in the list. Drag the arrows in **Move Axes** or the rings in **Rotate Rings**. Right-click a slider to restore its default.
+- **Right-click** on the board or press **Esc** to cancel placement or dragging. **Esc** also leaves a text field or closes the menu.
 
 ### Installation
-- Install via **Gale** or **r2modman** directly from Thunderstore, or import the `.zip` from [GitHub Releases](https://github.com/G4ndja/TSDynamicLights/releases) as a local mod.
+
+Install **BepInExPack** in your TaleSpire profile in **Gale** or **r2modman**. Import the `TSDynamicLights-<version>.zip` package from [GitHub Releases](https://github.com/G4ndja/TSDynamicLights/releases) as a local mod. Install it on each computer that should display the lights.
 
 ---
 
 ## Русский
 
-Мультиплеерный редактор динамического освещения для **TaleSpire** под управлением мастера (BepInEx 5 + Photon).  
-**Размещайте на доске точечные светильники, живые факелы и прожекторы с мягкими тенями от стен, объектов и миниатюр** — с **высокой производительностью** и альтернативным нативным режимом для слабых видеокарт. Всё готово к работе сразу после установки.
+Осветите таверну мерцающими факелами или направьте луч прожектора на потайную дверь. **TSDynamicLights** позволяет мастеру расставлять светильники прямо на доске TaleSpire. Игроки с модом видят освещение мастера и настраивают графику у себя.
 
 ### Возможности
-- **Точечные светильники и прожекторы с 3D-гизмо**: ставьте свет кликом по любой поверхности и настраивайте высоту, радиус, яркость, цвет (RGB / HEX) и направление луча прямо на доске через **Оси перемещения** и **Кольца вращения**.
-- **Мягкие тени PCSS или откалиброванный Нативный режим**: мгновенное переключение между **Картой / PCSS** (`256`–`2048`, мягкие тени с учётом тайлов, пропов и движущихся миниатюр) и **Нативным** режимом (штатный свет TaleSpire / Unity с выровненной яркостью — отлично подходит для macOS и слабых GPU).
-- **Режим «Факел»**: реалистичное живое пламя с лёгким покачиванием и мерцанием света и теней, плюс выбор частоты обновления теней **30 Гц / 60 Гц**.
-- **Сетевая синхронизация и сохранение по доскам**: свет редактирует только ГМ, настройки хранятся отдельно для каждой доски в `BepInEx/config/TSDynamicLights/boards/` и автоматически передаются всем игрокам на доске через Photon.
-- **Удобный интерфейс `EN / RU`**: компактное тёмное окно со счётчиком активных источников, личными настройками графики у каждого игрока и переключателем языка **EN / RU** в шапке.
+
+- **Точечный свет и прожекторы.** Настройте высоту, радиус, яркость и цвет. Выберите оттенок из палитры, задайте RGB или введите HEX-код. Включите **Факел** у точечного светильника, чтобы свет колыхался и менял яркость и оттенок.
+- **Тени.** Стены, предметы и движущиеся миниатюры отбрасывают тени. Для каждого источника можно выбрать резкие или мягкие тени либо отключить их.
+- **Локальная графика.** В режиме **Карта / PCSS** можно настроить мягкость теней, разрешение карты от 256 до 2048 и частоту обновления 30 или 60 Гц. Режим **Нативный** использует освещение и настройки теней игры. Если собственный рендерер мода не запускается, мод переходит в нативный режим.
+- **Сохранения и сетевая игра.** Светильники мастера сохраняются отдельно для каждой доски в `BepInEx/config/TSDynamicLights/boards/`. При входе на доску игроки автоматически получают текущее освещение. Редактирует его только активный мастер.
 
 ### Управление
-- **`Delete`** — открыть / закрыть меню `TSDynamicLights` (`Esc` отменяет текущее действие или закрывает меню). Клавишу можно переназначить в **Config editor** менеджера модов.
-- **ЛКМ** — установка, перемещение, наведение и выбор светильников на доске; перетаскивание стрелок или колец **X / Y / Z** редактирует выбранный источник (`ПКМ` / `Esc` — отмена).
-- **ПКМ по ползунку** — сброс параметра к значению по умолчанию.
+
+- **Delete** открывает и закрывает окно. Переназначить клавишу можно в параметре **MenuKey** в редакторе конфигурации менеджера модов. **EN / RU** переключает язык меню.
+- В режиме мастера выберите **+ Точечный** или **+ Прожектор** и щёлкните ЛКМ по поверхности. Второй щелчок задаёт направление прожектора.
+- Выберите светильник на доске или в списке. Тяните стрелки в режиме **Оси перемещения** или кольца в режиме **Кольца вращения**. ПКМ по ползунку возвращает исходное значение.
+- **ПКМ** на доске или **Esc** отменяет размещение и перетаскивание. **Esc** также завершает ввод текста или закрывает окно.
 
 ### Установка
-- Установите через **Gale** или **r2modman** из Thunderstore либо импортируйте `.zip` из [GitHub Releases](https://github.com/G4ndja/TSDynamicLights/releases) как локальный мод.
+
+Установите **BepInExPack** в профиль TaleSpire в **Gale** или **r2modman**. Импортируйте пакет `TSDynamicLights-<версия>.zip` из [GitHub Releases](https://github.com/G4ndja/TSDynamicLights/releases) как локальный мод. Установите его на каждом компьютере, где должно отображаться освещение.
 
 ---
 
 ### Credits, Open-Source Algorithms & License
-- **Modding Flag & Login Badge**: Adapted from [SetInjectionFlag](https://github.com/TaleSpire-Modding/SetInjectionFlag) (`Barry Coding`, `HolloFox`, MIT).
-- **Soft Shadow Filtering (PCSS)**: Based on Percentage-Closer Soft Shadows (Randima Fernando, NVIDIA).
 
-Full legal notices: [THIRD-PARTY-NOTICES.md](https://github.com/G4ndja/TSDynamicLights/blob/main/THIRD-PARTY-NOTICES.md) · Licensed under the **[MIT License](https://github.com/G4ndja/TSDynamicLights/blob/main/LICENSE)**.
+- The modding flag and login badge are adapted from [SetInjectionFlag](https://github.com/TaleSpire-Modding/SetInjectionFlag) by Barry Coding and HolloFox (MIT).
+- Soft shadow filtering is based on Percentage-Closer Soft Shadows (PCSS) by Randima Fernando, NVIDIA.
+
+[Third-party notices](https://github.com/G4ndja/TSDynamicLights/blob/main/THIRD-PARTY-NOTICES.md) · [MIT License](https://github.com/G4ndja/TSDynamicLights/blob/main/LICENSE)

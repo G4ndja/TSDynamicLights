@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.7
+
+### English
+
+- Unsaved lighting stays in memory if a write fails. The mod retries before switching boards and protects unreadable files from being overwritten.
+- Fixed lighting handover between GMs, including large boards and players connecting from multiple clients.
+- Fixed missing prop and miniature shadows. Custom shadows use less temporary video memory and recover after a graphics reset.
+- Native lighting takes over when custom rendering is unavailable. Right-clicking a spotlight slider now restores the correct default, and Esc cancels one action at a time.
+
+### Русский
+
+- При ошибке записи освещение остаётся в памяти. Мод повторяет сохранение до перехода на другую доску и защищает нечитаемые файлы от перезаписи.
+- Исправлена передача управления светом между мастерами, в том числе на больших досках и при входе с нескольких клиентов.
+- Исправлены пропадающие тени предметов и миниатюр. Карты теней требуют меньше временной видеопамяти и восстанавливаются после сброса графики.
+- Если рендерер мода недоступен, включается нативное освещение. ПКМ по ползунку прожектора возвращает правильное значение, а Esc отменяет одно действие за раз.
+
 ## v0.2.6
 
 ### English
