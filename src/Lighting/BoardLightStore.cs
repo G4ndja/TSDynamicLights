@@ -109,14 +109,10 @@ namespace TSDynamicLights
         public LightEntry Add(LightKind kind, Vector3 anchor)
         {
             if (!CanEdit) return null;
-            var light = new LightEntry
-            {
-                Kind = kind,
-                Anchor = anchor,
-                Height = kind == LightKind.Spot ? 3f : 1.25f,
-                Intensity = kind == LightKind.Spot ? 12f : 5f,
-                Range = kind == LightKind.Spot ? 15f : 10f
-            };
+            var light = new LightEntry { Kind = kind, Anchor = anchor };
+            light.Height = light.DefaultHeight;
+            light.Range = light.DefaultRange;
+            light.Intensity = light.DefaultIntensity;
             light.Normalize();
             _document.Lights.Add(light);
             Changed();

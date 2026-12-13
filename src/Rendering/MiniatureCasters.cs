@@ -95,9 +95,12 @@ namespace TSDynamicLights.Rendering
         public void Update(IReadOnlyList<LightEntry> lights, Action<Bounds> invalidate, double now, double animationInterval)
         {
             _captureLights.Clear();
-            foreach (var light in lights)
+            for (int i = 0; i < lights.Count; ++i)
+            {
+                var light = lights[i];
                 if (light.Enabled && light.Shadows != ShadowMode.Off)
                     _captureLights.Add(new LightCoverage(light));
+            }
 
             ++_scan;
             if (CreaturePresenter.HasInstance)
@@ -127,28 +130,15 @@ namespace TSDynamicLights.Rendering
         private void Track(CreatureBoardAsset asset, CreatureMorph morph, Action<Bounds> invalidate, double now,
             double animationInterval)
         {
+            // Unseen, hidden and distant assets all leave through the same cleanup
+            // pass. Invalidate the last shadow and release any baked meshes.
+            if (!RoughlyNearAnyLight(asset, _captureLights)) return;
             if (!_casters.TryGetValue(asset, out Caster caster))
             {
-                // Broad-phase reject distant unseen creatures before allocating a Caster or visiting renderers.
-                if (_captureLights.Count == 0 || !RoughlyNearAnyLight(asset, _captureLights))
-                    return;
                 caster = new Caster();
                 _casters.Add(asset, caster);
             }
             caster.LastSeen = _scan;
-            if (_captureLights.Count == 0 || !RoughlyNearAnyLight(asset, _captureLights))
-            {
-                caster.HasVisualBounds = false;
-                if (caster.HasBounds)
-                {
-                    invalidate(caster.Bounds);
-                    caster.HasBounds = false;
-                    caster.Poses.Clear();
-                    caster.Samples.Clear();
-                    caster.NextAnimationUpdate = now;
-                }
-                return;
-            }
             bool changed = caster.Morph != morph;
             if (changed)
             {

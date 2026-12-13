@@ -18,7 +18,7 @@ namespace BepInEx.Logging
     }
 }
 
-public static class LightChecks
+public static partial class LightChecks
 {
     private static readonly BepInEx.Logging.ManualLogSource Log = new BepInEx.Logging.ManualLogSource();
     private static int passed, failed;
@@ -34,6 +34,7 @@ public static class LightChecks
             Wire();
             Roles();
             Transfer();
+            Rendering();
             if (failed != 0) throw new Exception($"{failed} checks failed");
             Debug.Log($"DL PASS {passed} checks");
             EditorApplication.Exit(0);

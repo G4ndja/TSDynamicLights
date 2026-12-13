@@ -177,9 +177,9 @@ namespace TSDynamicLights.Rendering
         }
 
         private void RenderBoardFacesDirectly(Camera camera, Vector3 eye, RenderTexture target,
-            RenderTexture scratchCube, int faceMask, int floorFaceMask, bool hasFloor, CommandBuffer[] boardFaces)
+            RenderTexture scratch, int faceMask, int floorFaceMask, bool hasFloor, CommandBuffer[] boardFaces)
         {
-            RenderTexture renderDest = scratchCube != null ? scratchCube : target;
+            RenderTexture renderDest = scratch != null ? scratch : target;
             var projection = Matrix4x4.Perspective(90f, 1f, camera.nearClipPlane, camera.farClipPlane);
             var previousTarget = RenderTexture.active;
             var previousPosition = Shader.GetGlobalVector(CameraPosition);
@@ -193,7 +193,8 @@ namespace TSDynamicLights.Rendering
                 {
                     int bit = 1 << face;
                     if ((faceMask & bit) == 0) continue;
-                    Graphics.SetRenderTarget(renderDest, 0, (CubemapFace)face);
+                    if (renderDest.dimension == TextureDimension.Tex2D) Graphics.SetRenderTarget(renderDest);
+                    else Graphics.SetRenderTarget(renderDest, 0, (CubemapFace)face);
                     GL.Clear(true, true, camera.backgroundColor);
 
                     var view = Matrix4x4.identity;
@@ -204,8 +205,8 @@ namespace TSDynamicLights.Rendering
                     GL.LoadProjectionMatrix(projection);
                     if (boardFaces != null) Graphics.ExecuteCommandBuffer(boardFaces[face]);
                     if (hasFloor && (floorFaceMask & bit) != 0) Graphics.ExecuteCommandBuffer(_floor);
-                    if (scratchCube != null && !ReferenceEquals(scratchCube, target))
-                        Graphics.CopyTexture(scratchCube, face, 0, target, face, 0);
+                    if (scratch != null && !ReferenceEquals(scratch, target))
+                        Graphics.CopyTexture(scratch, scratch.dimension == TextureDimension.Tex2D ? 0 : face, 0, target, face, 0);
                 }
             }
             finally
@@ -218,9 +219,9 @@ namespace TSDynamicLights.Rendering
         }
 
         private void RenderMiniatureFacesDirectly(Camera camera, Vector3 eye, RenderTexture target,
-            RenderTexture scratchCube, int faceMask)
+            RenderTexture scratch, int faceMask)
         {
-            RenderTexture renderDest = scratchCube != null ? scratchCube : target;
+            RenderTexture renderDest = scratch != null ? scratch : target;
             var projection = Matrix4x4.Perspective(90f, 1f, camera.nearClipPlane, camera.farClipPlane);
             var previousTarget = RenderTexture.active;
             var previousPosition = Shader.GetGlobalVector(CameraPosition);
@@ -233,7 +234,8 @@ namespace TSDynamicLights.Rendering
                 for (int face = 0; face < 6; ++face)
                 {
                     if ((faceMask & (1 << face)) == 0) continue;
-                    Graphics.SetRenderTarget(renderDest, 0, (CubemapFace)face);
+                    if (renderDest.dimension == TextureDimension.Tex2D) Graphics.SetRenderTarget(renderDest);
+                    else Graphics.SetRenderTarget(renderDest, 0, (CubemapFace)face);
                     GL.Clear(true, true, camera.backgroundColor);
 
                     var view = Matrix4x4.identity;
@@ -243,8 +245,8 @@ namespace TSDynamicLights.Rendering
                     GL.modelview = view;
                     GL.LoadProjectionMatrix(projection);
                     Graphics.ExecuteCommandBuffer(_miniatures[face]);
-                    if (scratchCube != null && !ReferenceEquals(scratchCube, target))
-                        Graphics.CopyTexture(scratchCube, face, 0, target, face, 0);
+                    if (scratch != null && !ReferenceEquals(scratch, target))
+                        Graphics.CopyTexture(scratch, scratch.dimension == TextureDimension.Tex2D ? 0 : face, 0, target, face, 0);
                 }
             }
             finally

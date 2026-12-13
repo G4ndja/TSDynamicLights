@@ -207,13 +207,13 @@ public static class VerifyDynamicLights
                     wrapMode = TextureWrapMode.Clamp
                 };
                 Assert(miniCube.Create(), "Failed to create depth=0 R32_SFloat cubemap");
-                var scratchCube = new RenderTexture(testRes, testRes, 24, GraphicsFormat.R32_SFloat, 0)
+                var scratchFace = new RenderTexture(testRes, testRes, 24, GraphicsFormat.R32_SFloat, 0)
                 {
-                    dimension = TextureDimension.Cube,
+                    dimension = TextureDimension.Tex2D,
                     filterMode = FilterMode.Point,
                     wrapMode = TextureWrapMode.Clamp
                 };
-                Assert(scratchCube.Create(), "Failed to create shared scratch R32_SFloat cubemap");
+                Assert(scratchFace.Create(), "Failed to create shared R32_SFloat face");
 
                 var prev = RenderTexture.active;
                 var prevPos = Shader.GetGlobalVector("_WorldSpaceCameraPos");
@@ -234,14 +234,14 @@ public static class VerifyDynamicLights
                     miniCmd.DrawMesh(cubeMesh, Matrix4x4.TRS(new Vector3(0.5f, 0.5f, 0f), Quaternion.identity, new Vector3(0.35f, 0.1f, 0.35f)), mat, 0, 1);
                     GL.invertCulling = true;
                     Shader.SetGlobalVector("_WorldSpaceCameraPos", eye);
-                    Graphics.SetRenderTarget(scratchCube, 0, CubemapFace.NegativeY);
+                    Graphics.SetRenderTarget(scratchFace);
                     GL.Clear(true, true, new Color(500f, 0f, 0f, 0f));
                     GL.PushMatrix();
                     GL.modelview = view;
                     GL.LoadProjectionMatrix(Matrix4x4.Perspective(90f, 1f, 0.035f, 12f));
                     Graphics.ExecuteCommandBuffer(miniCmd);
                     GL.PopMatrix();
-                    Graphics.CopyTexture(scratchCube, (int)CubemapFace.NegativeY, 0, miniCube, (int)CubemapFace.NegativeY, 0);
+                    Graphics.CopyTexture(scratchFace, 0, 0, miniCube, (int)CubemapFace.NegativeY, 0);
                     GL.invertCulling = prevCull;
                     RenderTexture.active = prev;
                     Shader.SetGlobalVector("_WorldSpaceCameraPos", prevPos);
@@ -274,8 +274,8 @@ public static class VerifyDynamicLights
                     miniCmd.Release();
                     miniCube.Release();
                     Object.DestroyImmediate(miniCube);
-                    scratchCube.Release();
-                    Object.DestroyImmediate(scratchCube);
+                    scratchFace.Release();
+                    Object.DestroyImmediate(scratchFace);
                 }
             }
 
@@ -412,9 +412,9 @@ public static class VerifyDynamicLights
                 {
                     dimension = TextureDimension.Cube, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp
                 };
-                var scratchCube = new RenderTexture(testRes, testRes, 24, GraphicsFormat.R32_SFloat, 0)
+                var scratchFace = new RenderTexture(testRes, testRes, 24, GraphicsFormat.R32_SFloat, 0)
                 {
-                    dimension = TextureDimension.Cube, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp
+                    dimension = TextureDimension.Tex2D, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp
                 };
                 var faceCmds = new CommandBuffer[6];
                 for (int f = 0; f < 6; ++f) faceCmds[f] = new CommandBuffer();
@@ -425,7 +425,7 @@ public static class VerifyDynamicLights
                 bool prevCull = GL.invertCulling;
                 try
                 {
-                    Assert(boardCube.Create() && scratchCube.Create(), "Failed to create board cull test cubemaps");
+                    Assert(boardCube.Create() && scratchFace.Create(), "Failed to create board cull test cubemaps");
                     tfBuf.SetData(transforms);
                     bndBuf.SetData(boundsArr);
                     idBuf.SetData(identifiers);
@@ -477,7 +477,7 @@ public static class VerifyDynamicLights
                     Shader.SetGlobalVector("_WorldSpaceCameraPos", eye);
                     for (int f = 0; f < 6; ++f)
                     {
-                        Graphics.SetRenderTarget(scratchCube, 0, (CubemapFace)f);
+                        Graphics.SetRenderTarget(scratchFace);
                         GL.Clear(true, true, new Color(3f * range * range + 1f, 0f, 0f, 0f));
                         var view = Matrix4x4.identity;
                         view.SetRow(0, new Vector4(right[f].x, right[f].y, right[f].z, -Vector3.Dot(right[f], eye)));
@@ -486,7 +486,7 @@ public static class VerifyDynamicLights
                         GL.modelview = view;
                         GL.LoadProjectionMatrix(proj);
                         Graphics.ExecuteCommandBuffer(faceCmds[f]);
-                        Graphics.CopyTexture(scratchCube, f, 0, boardCube, f, 0);
+                        Graphics.CopyTexture(scratchFace, 0, 0, boardCube, f, 0);
                     }
                     GL.PopMatrix();
                     GL.invertCulling = prevCull;
@@ -533,7 +533,7 @@ public static class VerifyDynamicLights
                     offBuf.Release(); stBuf.Release(); masterTf.Release();
                     templateArgs.Dispose(); argsBuf.Dispose();
                     boardCube.Release(); Object.DestroyImmediate(boardCube);
-                    scratchCube.Release(); Object.DestroyImmediate(scratchCube);
+                    scratchFace.Release(); Object.DestroyImmediate(scratchFace);
                 }
             }
         }

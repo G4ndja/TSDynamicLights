@@ -61,6 +61,8 @@ namespace TSDynamicLights.Rendering
         private static readonly int ReceiverMaskId = Shader.PropertyToID("_DLMiniatureReceivers");
         private static readonly int ReceiverMaskActiveId = Shader.PropertyToID("_DLReceiversActive");
         private static readonly int ReceiverSizeId = Shader.PropertyToID("_DLReceiverSize");
+        private readonly RenderTextureFormat _maskFormat = SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.R8)
+            ? RenderTextureFormat.R8 : RenderTextureFormat.ARGB32;
         private readonly Plane[] _planes = new Plane[6];
         private readonly List<PreparedLight> _prepared = new List<PreparedLight>();
         private readonly List<VisibleLight> _visible = new List<VisibleLight>();
@@ -127,7 +129,7 @@ namespace TSDynamicLights.Rendering
                 var light = lights[i];
                 if (!LightVolume.TryVisibleBounds(light, cameraPosition, _planes, lightDistance,
                         out Bounds bounds, out float distance) ||
-                    !LightVolume.TryViewportBounds(view, proj, viewProj, near, ortho, bounds, out Vector4 rect))
+                    !LightVolume.TryViewportBounds(view, proj, viewProj, near, ortho, bounds, light.Kind == LightKind.Point, out Vector4 rect))
                     continue;
 
                 float lightWeight = LightVolume.LodWeight(distance, lightDistance, 12f);
@@ -145,8 +147,10 @@ namespace TSDynamicLights.Rendering
             _shadows = shadows;
             if (camera == null || camera.actualRenderingPath != RenderingPath.DeferredShading || lights == null || lights.Count == 0)
             {
+                if (_attached != null) _commands.Clear();
                 _prepared.Clear();
                 _visible.Clear();
+                _receiverLights.Clear();
                 _selectedShadows.Clear();
                 _preparedFrame = -1;
                 Shadowed = 0;
@@ -200,8 +204,8 @@ namespace TSDynamicLights.Rendering
             _commands.SetGlobalFloat(ReceiverMaskActiveId, mask ? 1f : 0f);
             if (mask)
             {
-                int width = camera.scaledPixelWidth, height = camera.scaledPixelHeight;
-                _commands.GetTemporaryRT(ReceiverMaskId, width, height, 0, FilterMode.Point, RenderTextureFormat.R8);
+                int width = Mathf.Max(1, camera.scaledPixelWidth), height = Mathf.Max(1, camera.scaledPixelHeight);
+                _commands.GetTemporaryRT(ReceiverMaskId, width, height, 0, FilterMode.Point, _maskFormat);
                 _commands.SetRenderTarget(ReceiverMaskId);
                 _commands.ClearRenderTarget(false, true, Color.clear);
                 _commands.SetGlobalVector(ReceiverSizeId, new Vector4(1f / width, 1f / height, 0f, 0f));

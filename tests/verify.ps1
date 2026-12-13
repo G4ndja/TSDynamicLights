@@ -13,9 +13,12 @@ Copy-Item -LiteralPath "$repo/unity_shader_builder/ProjectSettings/ProjectVersio
     Set-Content -LiteralPath "$project/Packages/manifest.json" -Encoding ASCII
 Copy-Item -LiteralPath "$Managed/Newtonsoft.Json.dll","$PSScriptRoot/LightChecks.cs" -Destination $assets -Force
 foreach ($file in @('Lighting/BoardLightStore','Lighting/LightEntry','Lighting/TorchFlicker',
-        'Net/LightSyncSession','Net/PacketFraming')) {
+        'Net/LightSyncSession','Net/PacketFraming','Rendering/ShadowCache','Rendering/BoardOccluderCapture',
+        'Rendering/CubemapFaceCommands','Rendering/MiniatureCasters','Rendering/LightRenderer','Rendering/NativeLightRenderer')) {
     Copy-Item -LiteralPath "$repo/src/$file.cs" -Destination $assets -Force
 }
+Copy-Item -LiteralPath "$PSScriptRoot/BoardDouble.cs","$PSScriptRoot/RenderingChecks.cs" -Destination $assets -Force
+Copy-Item -LiteralPath "$repo/assets/bundles/tsdynamiclights_shaders.bundle" -Destination "$project/check.bundle" -Force
 $proc = Start-Process -FilePath $UnityExe -WindowStyle Hidden -ArgumentList @(
     '-batchmode','-force-d3d11','-projectPath',('"{0}"' -f $project),
     '-executeMethod','LightChecks.Run','-logFile',('"{0}"' -f $log)

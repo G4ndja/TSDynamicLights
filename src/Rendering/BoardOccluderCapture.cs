@@ -25,7 +25,8 @@ namespace TSDynamicLights.Rendering
             public int[] LastCounts = Array.Empty<int>();
             public int[] Offsets;
             public IndirectInstancingArgs[] InitialArgs;
-            public ComputeBuffer OffsetBuffer, Transforms;
+            public ComputeBuffer OffsetBuffer;
+            public int RecordedMeshCount = -1;
             public GraphicsBuffer Template, Args;
             public Bounds LastBounds;
             public bool LayoutDirty = true;
@@ -63,17 +64,9 @@ namespace TSDynamicLights.Rendering
                 LayoutDirty = true;
             }
 
-            public void EnsureTransforms(int required)
-            {
-                if (Transforms != null && required <= Transforms.count) return;
-                ClearFaces();
-                Transforms?.Release();
-                Transforms = new ComputeBuffer(checked((required + 1023) / 1024 * 1024), 64, ComputeBufferType.Structured);
-                LayoutDirty = true;
-            }
-
             public bool CountsChanged(int[] counts, int meshCount)
             {
+                if (RecordedMeshCount != meshCount) return true;
                 for (int i = 0; i < meshCount; ++i)
                     if (counts[i] != LastCounts[i]) return true;
                 return false;
@@ -82,7 +75,6 @@ namespace TSDynamicLights.Rendering
             public void Dispose()
             {
                 for (int i = 0; i < Faces.Length; ++i) Faces[i].Release();
-                Transforms?.Release();
                 OffsetBuffer?.Release();
                 Template?.Dispose();
                 Args?.Dispose();
@@ -105,6 +97,7 @@ namespace TSDynamicLights.Rendering
         private readonly int _kernel;
         private readonly bool _customCull;
         private readonly CubemapFaceCommands _draw;
+        private ComputeBuffer _transforms;
         private int[] _counts = Array.Empty<int>();
 
         public BoardOccluderCapture(BoardPresentation board, ComputeShader customCull, ComputeShader fallbackPrototype)
@@ -163,6 +156,10 @@ namespace TSDynamicLights.Rendering
         {
             foreach (var plan in _plans.Values) plan.Dispose();
             _plans.Clear();
+            _visible.Clear();
+            _evict.Clear();
+            _transforms?.Release();
+            _transforms = null;
         }
 
         public int RefreshMiniatures(Camera camera, LightEntry light, Vector3 eye, int faceMask,
@@ -198,7 +195,10 @@ namespace TSDynamicLights.Rendering
                 for (int b = 0; b < batches.Length; ++b)
                 {
                     var batch = batches[b];
-                    _counts[batch.MeshRendererIndex.AsInt] += batch.InstanceCount;
+                    int index = batch.MeshRendererIndex.AsInt;
+                    if ((uint)index >= (uint)meshCount)
+                        throw new InvalidOperationException("Board mesh catalog is still loading.");
+                    _counts[index] += batch.InstanceCount;
                     total += batch.InstanceCount;
                 }
                 if (zone.ZoneGpuState.MostRecentTotalInstanceCount > 0)
@@ -216,13 +216,13 @@ namespace TSDynamicLights.Rendering
             // Custom cull stores 1 matrix per instance (6 * total); TaleSpire's fallback TS_Zone_CullToFace
             // stores forward + inverse matrices per instance (2 * 6 * total).
             int matricesPerInstance = _customCull ? 1 : 2;
-            plan.EnsureTransforms(checked(matricesPerInstance * 6 * total));
+            EnsureTransforms(checked(matricesPerInstance * 6 * total));
             if (plan.LayoutDirty || plan.CountsChanged(_counts, meshCount))
                 RecordLayout(plan, meshCount, total, occluder, occluderPass);
 
             Graphics.CopyBuffer(plan.Template, plan.Args);
             board.ShaderStateManager.GetGpuStateInternals(out var state);
-            _cull.SetBuffer(_kernel, MasterTransforms, plan.Transforms);
+            _cull.SetBuffer(_kernel, MasterTransforms, _transforms);
             _cull.SetBuffer(_kernel, DrawArgs, plan.Args);
             _cull.SetBuffer(_kernel, OffsetsId, plan.OffsetBuffer);
             _cull.SetBuffer(_kernel, ShaderState, state);
@@ -232,6 +232,23 @@ namespace TSDynamicLights.Rendering
             foreach (var zone in _visible) zone.Cull(_kernel, _cull, null);
             return _draw.Render(camera, eye, range, target, sharedDepth, floor, floorMaterial, floorPass, faceMask, plan.Faces,
                 minis, light, miniatureMaterial, ensureMiniatureTarget, getDepthForSize);
+        }
+
+        // Cull and draw are submitted sequentially for each light. Only the command
+        // recording is persistent, so all plans can share the largest transform buffer.
+        private void EnsureTransforms(int required)
+        {
+            if (_transforms != null && required <= _transforms.count) return;
+            var replacement = new ComputeBuffer(checked((required + 1023) / 1024 * 1024), 64,
+                ComputeBufferType.Structured);
+            foreach (var plan in _plans.Values)
+            {
+                plan.ClearFaces();
+                plan.Properties.Clear();
+                plan.LayoutDirty = true;
+            }
+            _transforms?.Release();
+            _transforms = replacement;
         }
 
         private LightPlan GetOrCreatePlan(LightEntry light)
@@ -286,31 +303,40 @@ namespace TSDynamicLights.Rendering
             int offset = 0;
             for (int i = 0; i < meshCount; ++i)
             {
-                plan.Offsets[i] = offset;
+                // The compute shader can reserve a slot even if this renderer is
+                // skipped below (missing mesh or shadow casting disabled).
+                int start = offset;
+                plan.Offsets[i] = start;
+                offset += _counts[i];
                 if (_counts[i] == 0) continue;
                 var renderer = PlaceableManager.GetAssetMeshRendererByGlobalIndex(i);
                 // Match Native SharedBatchRenderer: skip non-shadow-casting subassets when custom compute filters OptionsMask.
                 if (_customCull && renderer.CastShadows == ShadowCastingMode.Off) continue;
                 var mesh = renderer.OccluderMesh != null ? renderer.OccluderMesh : renderer.Mesh;
-                if (mesh == null) continue;
-                var args = new IndirectInstancingArgs(mesh, renderer.SubMeshIndex);
+                if (mesh == null || mesh.subMeshCount <= 0) continue;
+                int submesh = renderer.SubMeshIndex;
+                if ((uint)submesh >= (uint)mesh.subMeshCount)
+                {
+                    if (mesh.subMeshCount != 1) continue;
+                    submesh = 0;
+                }
+                var args = new IndirectInstancingArgs(mesh, submesh);
                 for (int face = 0; face < 6; ++face)
                     plan.InitialArgs[6 * i + face] = args;
-                CubemapFaceCommands.AddMesh(plan.Faces, plan.Properties, mesh, renderer.SubMeshIndex, material,
-                    shaderPass, i, offset, faceStride, plan.Transforms, plan.Args);
-                offset += _counts[i];
+                CubemapFaceCommands.AddMesh(plan.Faces, plan.Properties, mesh, submesh, material,
+                    shaderPass, i, start, faceStride, _transforms, plan.Args);
             }
             plan.Template.SetData(plan.InitialArgs);
             plan.OffsetBuffer.SetData(plan.Offsets);
             Array.Copy(_counts, plan.LastCounts, meshCount);
+            plan.RecordedMeshCount = meshCount;
             plan.LayoutDirty = false;
         }
 
         public void Dispose()
         {
             _draw.Dispose();
-            foreach (var plan in _plans.Values) plan.Dispose();
-            _plans.Clear();
+            Clear();
             Object.Destroy(_cull);
         }
     }

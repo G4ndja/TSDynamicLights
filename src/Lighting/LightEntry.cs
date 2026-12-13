@@ -13,6 +13,10 @@ namespace TSDynamicLights
         private const float DefaultEmitterRadius = 0.05f;
 
         public string Id;
+
+        [JsonIgnore] public float DefaultHeight => Kind == LightKind.Spot ? 3f : 1.25f;
+        [JsonIgnore] public float DefaultIntensity => Kind == LightKind.Spot ? 12f : 5f;
+        [JsonIgnore] public float DefaultRange => Kind == LightKind.Spot ? 15f : 10f;
         public string Name;
         public LightKind Kind;
         public ShadowMode Shadows = ShadowMode.Pcss;
@@ -113,9 +117,9 @@ namespace TSDynamicLights
             if (!Finite(Anchor)) Anchor = Vector3.zero;
             Direction = Finite(Direction) && Direction.sqrMagnitude > 0.0001f ? Direction.normalized : Vector3.down;
             Up = Finite(Up) ? Vector3.ProjectOnPlane(Up, Direction).normalized : Vector3.zero;
-            Height = Clamp(Height, -3f, 16f, 1.25f);
-            Range = Clamp(Range, 0.75f, 48f, 10f);
-            Intensity = Clamp(Intensity, 0f, MaxIntensity, 5f);
+            Height = Clamp(Height, -3f, 16f, DefaultHeight);
+            Range = Clamp(Range, 0.75f, 48f, DefaultRange);
+            Intensity = Clamp(Intensity, 0f, MaxIntensity, DefaultIntensity);
             Angle = Clamp(Angle, 12f, 120f, 55f);
             EmitterRadius = Clamp(EmitterRadius, 0.03f, 0.9f, DefaultEmitterRadius);
             Color = new Color(Clamp(Color.r, 0f, 1f, 1f), Clamp(Color.g, 0f, 1f, 1f), Clamp(Color.b, 0f, 1f, 1f));
@@ -299,20 +303,15 @@ namespace TSDynamicLights
             return 2048;
         }
 
-        public static bool TryViewportBounds(Camera camera, Bounds bounds, out Vector4 rect) =>
-            TryViewportBounds(camera.worldToCameraMatrix, camera.projectionMatrix,
-                camera.projectionMatrix * camera.worldToCameraMatrix, camera.nearClipPlane, camera.orthographic,
-                bounds, out rect);
-
         public static bool TryViewportBounds(Matrix4x4 view, Matrix4x4 proj, Matrix4x4 viewProj, float near,
-            bool orthographic, Bounds bounds, out Vector4 rect)
+            bool orthographic, Bounds bounds, bool pointLight, out Vector4 rect)
         {
-            bool isCube = Mathf.Abs(bounds.extents.x - bounds.extents.y) <= 1e-4f &&
-                          Mathf.Abs(bounds.extents.y - bounds.extents.z) <= 1e-4f;
+            // A diagonal spotlight can have a cubic bounding box too. Only point
+            // lights are contained by the inscribed sphere of that box.
             Vector4 sphereRect = new Vector4(0f, 0f, 1f, 1f);
             if (!orthographic)
             {
-                float radius = isCube ? bounds.extents.x : bounds.extents.magnitude;
+                float radius = pointLight ? bounds.extents.x : bounds.extents.magnitude;
                 if (!TrySphereViewportRect(view, proj, near, bounds.center, radius, out sphereRect))
                 {
                     rect = default;
@@ -320,7 +319,7 @@ namespace TSDynamicLights
                 }
                 // For point lights (cubic bounds), the analytical sphere projection is strictly tighter than
                 // projecting all 8 corners of the sqrt(3)-larger AABB — return immediately with 0 corner math.
-                if (isCube)
+                if (pointLight)
                 {
                     rect = sphereRect;
                     return rect.z > rect.x && rect.w > rect.y;
@@ -381,8 +380,8 @@ namespace TSDynamicLights
                 return true;
             }
 
-            ProjectSphereAxis(c.x, cz, radius, near, proj.m00, proj.m02, out float minX, out float maxX);
-            ProjectSphereAxis(c.y, cz, radius, near, proj.m11, proj.m12, out float minY, out float maxY);
+            ProjectSphereAxis(c.x, cz, radius, near, proj.m00, -proj.m02, out float minX, out float maxX);
+            ProjectSphereAxis(c.y, cz, radius, near, proj.m11, -proj.m12, out float minY, out float maxY);
             const float pad = 0.004f;
             rect = new Vector4(
                 Mathf.Clamp01(minX - pad),
