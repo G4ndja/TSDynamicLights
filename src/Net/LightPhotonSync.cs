@@ -65,6 +65,7 @@ namespace TSDynamicLights.Net
         private sealed class RoomChannel : IDisposable
         {
             private readonly Queue<(int sender, byte[] data)> _inbox = new Queue<(int, byte[])>();
+            private readonly HashSet<int> _roomActors = new HashSet<int>();
             private readonly HashSet<int> _gmActors = new HashSet<int>();
             private readonly RaiseEventOptions _broadcastOptions = new RaiseEventOptions { CachingOption = EventCaching.DoNotCache, Receivers = ReceiverGroup.Others };
             private readonly RaiseEventOptions _targetedOptions = new RaiseEventOptions { CachingOption = EventCaching.DoNotCache };
@@ -98,9 +99,9 @@ namespace TSDynamicLights.Net
             public void Tick(Guid board, float now, int localActor, bool editing)
             {
                 bool gm = LocalClient.HasInstance && LocalClient.IsInGmMode;
-                bool incoming;
-                lock (_inbox) incoming = _inbox.Count > 0;
-                if (incoming || _board != board || _localActor != localActor || _localGm != gm ||
+                int incoming;
+                lock (_inbox) incoming = _inbox.Count;
+                if (incoming > 0 || _board != board || _localActor != localActor || _localGm != gm ||
                     now >= _nextRosterCheck)
                 {
                     _board = board;
@@ -108,18 +109,28 @@ namespace TSDynamicLights.Net
                     _localGm = gm;
                     _nextRosterCheck = now + 0.5f;
                     _gmActors.Clear();
+                    _roomActors.Clear();
                     if (gm && localActor > 0) _gmActors.Add(localActor);
-                    foreach (var player in PhotonNetwork.otherPlayers)
+                    var clients = BoardSessionManager.PhotonIdToClientGuid;
+                    var modes = BoardSessionManager.ClientsModes;
+                    var players = PhotonNetwork.otherPlayers;
+                    if (players != null)
                     {
-                        if (player == null || player.IsInactive || player.ID <= 0) continue;
-                        if (IsRemoteActorGm(player.ID))
-                            _gmActors.Add(player.ID);
+                        foreach (var player in players)
+                        {
+                            if (player == null || player.IsInactive || player.ID <= 0) continue;
+                            _roomActors.Add(player.ID);
+                            // GM authority belongs to the specific client, even with multiple logins.
+                            if (clients != null && clients.TryGetValue(player.ID, out var client) &&
+                                modes != null && modes.TryGetValue(client, out var mode) && mode == ClientMode.GameMaster)
+                                _gmActors.Add(player.ID);
+                        }
                     }
-                    _session.SetRoom(board, localActor, gm, _gmActors);
+                    _session.SetRoom(board, localActor, gm, _gmActors, _roomActors);
                 }
                 long nowMs = (long)(now * 1000.0);
-                if (incoming)
-                    for (int i = 0; i < 256; ++i)
+                if (incoming > 0)
+                    for (int i = 0; i < incoming; ++i)
                     {
                         (int sender, byte[] data) packet;
                         lock (_inbox)
@@ -130,26 +141,6 @@ namespace TSDynamicLights.Net
                         _session.Receive(packet.sender, packet.data, nowMs);
                     }
                 _session.Tick(now, nowMs, editing, _send);
-            }
-
-            private static bool IsRemoteActorGm(int actorId)
-            {
-                try
-                {
-                    if (BoardSessionManager.PhotonIdToClientGuid != null &&
-                        BoardSessionManager.PhotonIdToClientGuid.TryGetValue(actorId, out var client))
-                    {
-                        if (BoardSessionManager.ClientsModes != null &&
-                            BoardSessionManager.ClientsModes.TryGetValue(client, out var mode))
-                            return mode == ClientMode.GameMaster;
-
-                        if (BoardSessionManager.ClientsPlayerGuids != null &&
-                            BoardSessionManager.ClientsPlayerGuids.TryGetValue(client, out var playerGuid))
-                            return CampaignSessionManager.AreAnyOfPlayersClientsInGmMode(playerGuid);
-                    }
-                }
-                catch { }
-                return false;
             }
 
             private bool Send(int actor, byte[] data)

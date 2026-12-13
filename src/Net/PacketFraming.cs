@@ -161,7 +161,7 @@ namespace TSDynamicLights.Net
             chunkIndex = 0;
             chunkCount = 0;
 
-            if (packet == null || packet.Length < HeaderSize)
+            if (packet == null || packet.Length < HeaderSize || packet.Length > HeaderSize + MaxChunkPayloadBytes)
                 return false;
 
             if (packet[0] != MagicBytes[0] ||
@@ -170,7 +170,7 @@ namespace TSDynamicLights.Net
                 packet[3] != MagicBytes[3])
                 return false;
 
-            if (packet[4] != ProtocolVersion)
+            if (packet[4] != ProtocolVersion || packet[7] != 0)
                 return false;
 
             messageType = packet[5];

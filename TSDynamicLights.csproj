@@ -6,6 +6,7 @@
     <AssemblyName>TSDynamicLights</AssemblyName>
     <RootNamespace>TSDynamicLights</RootNamespace>
     <Version>0.2.6</Version>
+    <EnableDefaultItems>false</EnableDefaultItems>
     <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <Optimize>true</Optimize>
@@ -15,8 +16,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Remove="unity_shader_builder\**;tests\**" />
-    <None Remove="unity_shader_builder\**;tests\**" />
+    <Compile Include="src/**/*.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -31,15 +31,15 @@
     </Reference>
 
     <!-- TaleSpire Managed Assemblies -->
-    <Reference Include="Bouncyrock.TaleSpire.Runtime">
+    <Reference Include="Bouncyrock.TaleSpire.Runtime" ExternallyResolved="true">
       <HintPath>$(TaleSpireManagedDir)\Bouncyrock.TaleSpire.Runtime.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Bouncyrock.TaleSpire.Homeless.Runtime">
+    <Reference Include="Bouncyrock.TaleSpire.Homeless.Runtime" ExternallyResolved="true">
       <HintPath>$(TaleSpireManagedDir)\Bouncyrock.TaleSpire.Homeless.Runtime.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="Bouncyrock.TaleSpire.3rdParty.Runtime">
+    <Reference Include="Bouncyrock.TaleSpire.3rdParty.Runtime" ExternallyResolved="true">
       <HintPath>$(TaleSpireManagedDir)/Bouncyrock.TaleSpire.3rdParty.Runtime.dll</HintPath>
       <Private>false</Private>
     </Reference>

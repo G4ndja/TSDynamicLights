@@ -15,6 +15,7 @@ namespace TSDynamicLights
         [Serializable]
         private sealed class Document
         {
+            [JsonProperty(Required = Required.Always)]
             public List<LightEntry> Lights = new List<LightEntry>();
         }
 
@@ -35,11 +36,14 @@ namespace TSDynamicLights
         private static readonly JsonSerializerSettings Serializer = new JsonSerializerSettings
         {
             ContractResolver = new LightContractResolver(),
+            CheckAdditionalContent = true,
+            MaxDepth = 16,
             Formatting = Formatting.Indented
         };
 
         private readonly string _directory;
         private readonly ManualLogSource _log;
+        private Guid _board;
         private string _path;
         private bool _dirty;
         private bool _loadFailed;
@@ -61,18 +65,21 @@ namespace TSDynamicLights
 
         public bool SwitchBoard(Guid id)
         {
-            string path = id == Guid.Empty ? null : Path.Combine(_directory, id.ToString("N") + ".json");
-            if (path == _path) return true;
-            if (_dirty && !Flush())
-                _log.LogWarning($"Lights: could not save previous board before switching ({_path}); proceeding to new board.");
+            if (id == _board) return true;
+            // Keep the old document alive on write failure. Tick retries after the
+            // backoff, and Plugin keeps the old lights off the destination board.
+            if (_dirty && ((Error != null && Time.unscaledTime < _saveAt) || !Flush()))
+                return false;
 
+            string path = id == Guid.Empty ? null : Path.Combine(_directory, id.ToString("N") + ".json");
+            _board = id;
             _path = path;
             _document = new Document();
             _dirty = false;
             _loadFailed = false;
             HasSavedFile = false;
             Error = null;
-            if (path == null || !File.Exists(path)) return true;
+            if (path == null) return true;
 
             HasSavedFile = true;
             try
@@ -85,6 +92,11 @@ namespace TSDynamicLights
             }
             catch (Exception ex) when (IsIoOrFormatError(ex))
             {
+                if (ex is FileNotFoundException || ex is DirectoryNotFoundException)
+                {
+                    HasSavedFile = false;
+                    return true;
+                }
                 // Keep _path bound in read-only error state so we neither re-log every frame
                 // nor risk overwriting the unreadable/corrupted file on disk.
                 _loadFailed = true;
@@ -153,7 +165,7 @@ namespace TSDynamicLights
             foreach (var light in lights)
             {
                 light.Normalize();
-                if (!ids.Add(light.Id)) light.Id = Guid.NewGuid().ToString("N");
+                while (!ids.Add(light.Id)) light.Id = Guid.NewGuid().ToString("N");
             }
         }
 
@@ -170,7 +182,7 @@ namespace TSDynamicLights
                 Directory.CreateDirectory(_directory);
                 string temporary = _path + ".tmp";
                 File.WriteAllText(temporary, JsonConvert.SerializeObject(_document, Serializer));
-                if (File.Exists(_path)) File.Replace(temporary, _path, null);
+                if (HasSavedFile && File.Exists(_path)) File.Replace(temporary, _path, null);
                 else File.Move(temporary, _path);
                 _dirty = false;
                 HasSavedFile = true;
@@ -187,7 +199,7 @@ namespace TSDynamicLights
         }
 
         private static bool IsIoOrFormatError(Exception ex) =>
-            ex is IOException || ex is JsonException || ex is UnauthorizedAccessException ||
+            ex is IOException || ex is InvalidDataException || ex is JsonException || ex is UnauthorizedAccessException ||
             ex is NotSupportedException || ex is ArgumentException || ex is FormatException ||
             ex is SecurityException;
     }

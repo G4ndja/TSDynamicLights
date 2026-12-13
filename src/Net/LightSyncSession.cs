@@ -24,6 +24,7 @@ namespace TSDynamicLights.Net
         private int _localActor;
         private bool _localGm;
         private int _confirmedRemotePublisher;
+        private int _snapshotOwner;
         private bool _probingLowerGm;
         private float _probeUntil;
         private ulong _observedEdit, _publishedRevision, _receivedRevision;
@@ -47,13 +48,21 @@ namespace TSDynamicLights.Net
             _log = log;
         }
 
-        public void SetRoom(Guid board, int localActor, bool localGm, HashSet<int> gmActors)
+        public void SetRoom(Guid board, int localActor, bool localGm, HashSet<int> gmActors, HashSet<int> roomActors = null)
         {
             bool boardOrActorChanged = _board != board || _localActor != localActor;
             bool wasPublisher = IsPublisher;
             bool wasFollowing = Following;
             int prevPublisher = _confirmedRemotePublisher;
             bool hadLowerGm = HasLowerRemoteGm(_localActor);
+            bool promoted = localGm && !_localGm;
+            bool rosterChanged = gmActors == null ? _gmActors.Count != 0 : !_gmActors.SetEquals(gmActors);
+            if (_snapshotOwner > 0 && _snapshotOwner != localActor && roomActors != null &&
+                !roomActors.Contains(_snapshotOwner) && !localGm)
+            {
+                _remote = null;
+                _snapshotOwner = 0;
+            }
 
             _gmActors.Clear();
             if (gmActors != null)
@@ -79,7 +88,7 @@ namespace TSDynamicLights.Net
                 _probingLowerGm = false;
                 _probeUntil = 0f;
             }
-            else if (boardOrActorChanged || (!wasPublisher && !wasFollowing) || (!hadLowerGm && hasLowerGm))
+            else if (boardOrActorChanged || promoted || prevPublisher != 0 || !hadLowerGm)
             {
                 // Probe lower-ID co-GMs first so a joining co-GM yields cleanly instead of split-brain broadcasting.
                 _probingLowerGm = true;
@@ -89,32 +98,31 @@ namespace TSDynamicLights.Net
             // If a non-GM follower sees a lower-ID GM join than the current confirmed publisher,
             // request a fresh snapshot so the player follows the authoritative lower-ID GM immediately.
             int lowestRemoteGm = GetLowestRemoteGm(localActor);
-            if (!localGm && _confirmedRemotePublisher != 0 && lowestRemoteGm > 0 && lowestRemoteGm < _confirmedRemotePublisher)
+            if (rosterChanged && !localGm && (_confirmedRemotePublisher == 0 ||
+                (lowestRemoteGm > 0 && lowestRemoteGm < _confirmedRemotePublisher)))
             {
                 _needsResync = true;
                 _nextRequest = 0f;
             }
 
-            bool roleChanged = boardOrActorChanged || wasPublisher != IsPublisher ||
+            bool roleChanged = boardOrActorChanged || (promoted && _probingLowerGm) || wasPublisher != IsPublisher ||
                 prevPublisher != _confirmedRemotePublisher || (wasFollowing != Following && _confirmedRemotePublisher == 0);
             if (!roleChanged) return;
 
             if (!sameBoard)
             {
                 _remote = null;
+                _snapshotOwner = 0;
             }
             else if (IsPublisher)
             {
-                // Only adopt a received session snapshot if this GM has no saved lighting file
-                // of their own for this board yet — never overwrite existing saved board data.
-                if (_remote != null && _remote.Count > 0 && !_store.HasSavedFile && _store.Lights.Count == 0)
-                    _store.Adopt(_remote);
-                _remote = null;
+                TakeOver();
             }
             else if (wasPublisher)
             {
                 // Deep-clone so incoming ReuseLights mutations never touch _store.Lights references.
                 _remote = CloneLights(_store.Lights);
+                _snapshotOwner = localActor;
             }
 
             _receivedRevision = 0;
@@ -125,6 +133,15 @@ namespace TSDynamicLights.Net
             _outbound = null;
             _requests.Clear();
             _reassembler.Clear();
+        }
+
+        private void TakeOver()
+        {
+            // A GM with no local file inherits the last snapshot, including on probe timeout.
+            if (_remote != null && _remote.Count > 0 && !_store.HasSavedFile && _store.Lights.Count == 0)
+                _store.Adopt(_remote);
+            _remote = null;
+            _snapshotOwner = 0;
         }
 
         public void Receive(int sender, byte[] packet, long nowMs)
@@ -157,7 +174,7 @@ namespace TSDynamicLights.Net
                 new ReadOnlySpan<byte>(payload, 16, 8));
 
             bool publisherSwitched = _confirmedRemotePublisher != sender;
-            if (!publisherSwitched && revision <= _receivedRevision) return;
+            if (revision == 0 || (!publisherSwitched && revision <= _receivedRevision)) return;
 
             try
             {
@@ -170,18 +187,18 @@ namespace TSDynamicLights.Net
                     _outbound = null;
                     _publish = false;
                     _requests.Clear();
-                    _remote = CloneLights(_store.Lights);
                 }
 
                 if (_remote != null) ReuseLights(lights);
                 _remote = lights;
+                _snapshotOwner = sender;
                 _confirmedRemotePublisher = sender;
                 _probingLowerGm = false;
                 _probeUntil = 0f;
                 _receivedRevision = revision;
                 _needsResync = false;
             }
-            catch (Exception ex) when (ex is JsonException || ex is IOException || ex is DecoderFallbackException)
+            catch (Exception ex) when (ex is JsonException || ex is IOException || ex is InvalidDataException || ex is DecoderFallbackException)
             {
                 _log.LogDebug("Invalid light snapshot: " + ex.Message);
             }
@@ -213,12 +230,13 @@ namespace TSDynamicLights.Net
             if (_probingLowerGm)
             {
                 if (_probeUntil <= 0f) _probeUntil = now + CoGmProbeSeconds;
-                else if (now >= _probeUntil)
+                else if (now >= _probeUntil && _reassembler.PendingCount == 0)
                 {
                     // No lower-ID GM responded with a modded snapshot: assume they are modless and claim publisher.
                     _probingLowerGm = false;
                     _probeUntil = 0f;
-                    _remote = null;
+                    TakeOver();
+                    _observedEdit = _store.Revision;
                     _publish = true;
                     _publishAt = 0f;
                     _needsResync = false;
@@ -233,7 +251,7 @@ namespace TSDynamicLights.Net
                     if (_reassembler.PruneExpired(nowMs) > 0)
                         _needsResync = true;
                 }
-                if ((_receivedRevision == 0 || _needsResync) && now >= _nextRequest)
+                if ((_receivedRevision == 0 || _needsResync) && now >= _nextRequest && _reassembler.PendingCount == 0)
                 {
                     _nextRequest = now + (_probingLowerGm ? 1.2f : 4f);
                     int requestTarget = GetRequestTarget();
@@ -264,6 +282,7 @@ namespace TSDynamicLights.Net
                 else _requests.Clear();
                 _publish = false;
                 _outbound = BuildSnapshot();
+                if (_outbound == null) { _nextSend = now + 5f; return; }
                 _target = target;
                 _chunk = 0;
             }
